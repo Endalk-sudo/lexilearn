@@ -2,7 +2,7 @@
 
 > **Local-First, Privacy-Focused English Vocabulary Learning Platform with Tactile Neumorphism (Soft UI) and Local AI Mentoring**
 
-[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.4.1-blue.svg)](package.json)
 [![Next.js](https://img.shields.io/badge/Next.js-16%20(Turbopack)-black.svg)](https://nextjs.org/)
 [![React](https://img.shields.io/badge/React-19-61dafb.svg)](https://react.dev/)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind-v4-38bdf8.svg)](https://tailwindcss.com/)
@@ -13,9 +13,11 @@
 
 ## Overview
 
-**LexiLearn AI** is a modern, distraction-free vocabulary acquisition platform engineered with a tactile **Neumorphic (Soft UI)** design system, Anki-compatible **SuperMemo SM-2** spaced repetition, and an optional **local AI Mentor** powered by Ollama. 
+**LexiLearn AI** is a modern, distraction-free vocabulary acquisition platform engineered with a tactile **Neumorphic (Soft UI)** design system, Anki-compatible **SuperMemo SM-2** spaced repetition, and an optional **AI Mentor**.
 
-All user data, learning progress, word definitions, and AI interactions remain **100% on your local machine** inside an embedded SQLite database. There are zero cloud telemetry calls, no third-party trackers, and no external dependencies required for core learning and review workflows.
+All user data, learning progress and word definitions live **on your local machine** inside an embedded SQLite database. There are zero telemetry calls, no third-party trackers, and no network dependency for core learning and review workflows.
+
+AI is local by default (**Ollama**). You may *opt in* to OpenRouter or Google Gemini in Settings; doing so sends the prompts you submit to that provider. Nothing is sent anywhere until you configure a cloud key.
 
 ---
 
@@ -33,12 +35,13 @@ All user data, learning progress, word definitions, and AI interactions remain *
 * Honest scheduling intervals (1d → 6d → EF × interval) with card mastery graduation (≥ 5 repetitions and interval ≥ 21 days).
 
 ### 3. Curated CEFR English Vocabulary
-* 2,569 seed headwords across **CEFR A1, A2, B1, and B2** levels.
+* 3,000 seed headwords across **CEFR A1, A2, B1, and B2** levels.
 * Contextual definitions, parts of speech, and real-world example sentences.
 * Single-word **Dictation Drills** with audio playback and 3-rung session ladders.
 
-### 4. Local AI Mentor & Coach Lab (Ollama)
-* **Local Inference**: Uses local Ollama models (`qwen3:8b` for structured conversation and `nomic-embed-text-v2-moe` for vector knowledge retrieval).
+### 4. AI Mentor & Coach Lab (local-first, cloud opt-in)
+* **Local by default**: Uses local Ollama models (`qwen3:8b` for structured conversation and `nomic-embed-text-v2-moe` for vector knowledge retrieval).
+* **Optional cloud providers**: OpenRouter and Google Gemini can be enabled in Settings. Keys are stored only in your local SQLite database; prompts are sent off-device only when you choose a cloud provider.
 * **Agentic Practice Loops**: Generates focus-locked practice branches (questions, real-world scenarios, challenges, and error recovery).
 * **Adaptive Error Handling**: Structured 4-level hint ladders without leaking answers, automatic self-correction, root-cause diagnosis, and error-card scheduling.
 * **Coach Lab**: Skill mastery visualization, weekly coach summaries, speech practice, and conversational naturalness scoring.
@@ -60,7 +63,7 @@ All user data, learning progress, word definitions, and AI interactions remain *
 | **Animations** | [Framer Motion](https://www.framer.com/motion/) (with `prefers-reduced-motion` compliance) |
 | **Database & ORM** | [better-sqlite3](https://github.com/WiseLibs/better-sqlite3), [Drizzle ORM](https://orm.drizzle.team/) (WAL mode) |
 | **Client State** | [Zustand](https://github.com/pmndrs/zustand) (synced to URL hash router) |
-| **Local AI** | [Ollama](https://ollama.ai/) (`qwen3:8b`, `nomic-embed-text-v2-moe`) |
+| **AI** | [Ollama](https://ollama.ai/) by default (`qwen3:8b`, `nomic-embed-text-v2-moe`); optional OpenRouter / Google Gemini |
 | **Testing** | [Vitest](https://vitest.dev/), Python Playwright / E2E test suites |
 
 ---
@@ -68,8 +71,8 @@ All user data, learning progress, word definitions, and AI interactions remain *
 ## Getting Started
 
 ### Prerequisites
-* **Node.js**: `20.x` or higher
-* **pnpm**: `9.x` or higher
+* **Node.js**: `22.x` or higher (CI runs 22)
+* **pnpm**: `10.x` or higher
 * **Ollama** *(Optional, for AI Mentor features)*: [Install Ollama](https://ollama.ai/) and run `ollama pull qwen3:8b`.
 
 ### 1. Installation
@@ -87,25 +90,41 @@ cp .env.example .env
 ```
 Default `.env` configuration:
 ```ini
-DATABASE_URL="file:db/custom.db"
-PORT=8000
+DATABASE_URL="file:./db/custom.db"
 OLLAMA_BASE_URL="http://127.0.0.1:11434"
 OLLAMA_MODEL="qwen3:8b"
 OLLAMA_EMBED_MODEL="nomic-embed-text-v2-moe"
+
+# Optional cloud providers (leave unset for fully local use)
+# AI_PROVIDER=auto
+# OPENROUTER_API_KEY=
+# OPENROUTER_MODEL=google/gemini-2.5-flash
+# GEMINI_API_KEY=
+# GEMINI_MODEL=gemini-2.5-flash
 ```
 
+The dev server listens on `127.0.0.1:8000`. Set `LEXILEARN_HOST=0.0.0.0` for
+the production server to expose it on a LAN, and list the hostnames you will use
+in `LEXILEARN_ALLOWED_HOSTS` (comma-separated) so the CSRF/host guard keeps
+accepting them.
+
 ### 3. Database Initialization & Seeding
-Initialize the SQLite schema and populate the 2,569 CEFR words:
+Initialize the SQLite schema:
 ```bash
 # Push schema to SQLite
 pnpm db:push
 
-# Seed CEFR A1-B2 vocabulary decks
+# Seed the 3,000 CEFR A1–B2 words (first run only)
 pnpm db:seed
 
-# Verify database integrity
+# Verify database integrity (exits non-zero on failure)
 pnpm db:verify
 ```
+
+`db:seed` refuses to run when decks already exist, because seeding replaces the
+vocabulary deck and resets learning progress. Pass `--force`
+(`pnpm db:seed -- --force`) only when you intend to wipe review history. Stored
+settings and AI provider keys are preserved.
 
 ### 4. Running the Development Server
 ```bash
@@ -122,9 +141,13 @@ To build the optimized Next.js standalone server:
 # Build standalone bundle
 pnpm build
 
-# Start production server
+# Start production server (binds 127.0.0.1 by default)
 pnpm start
 ```
+
+`pnpm start` binds to loopback so the unauthenticated local API is not reachable
+from other devices. To serve a LAN, run `LEXILEARN_HOST=0.0.0.0 pnpm start` and
+add the hostnames you use to `LEXILEARN_ALLOWED_HOSTS`.
 
 ---
 
@@ -132,13 +155,25 @@ pnpm start
 
 | Shortcut | Context | Action |
 |---|---|---|
-| `⌘K` or `/` | Anywhere | Open quick search & command palette |
-| `1` – `6` | Global Nav | Switch modes (Review, Learn, Dictate, Deck, Library, Coach) |
-| `Space` | Learn / Review | Flip card, reveal answer, replay audio |
-| `1` / `2` / `3` / `4` | Review (Answer Revealed) | Rate card: `1` (Again), `2` (Hard), `3` (Good), `4` (Easy) |
-| `H` | AI Mentor | Open next hint ladder level |
-| `R` | AI Mentor | Request new practice challenge / scenario |
-| `Esc` | Dialogs / Modals | Close modal or dismiss palette |
+| `⌘K` / `Ctrl+K` | Anywhere | Open quick search & command palette |
+| `?` | Anywhere | Show the in-app shortcut guide |
+| `[` | Anywhere | Toggle the navigation sidebar |
+| `M` | Anywhere | Toggle sound mute |
+| `G` then `T` / `R` / `L` / `D` / `V` / `B` / `P` / `C` | Anywhere | Go to Today / Review / Learn / Dictation / Study deck / Library / Progress / AI Coach |
+| `F` | Learn / Review / Progress | Toggle focus mode |
+| `Space` | Learn / Review | Flip card or reveal the answer |
+| `1` / `2` / `3` / `4` | Review (answer revealed) | Rate: Again / Hard / Good / Easy |
+| `R` / `S` | Review | Replay audio (normal / slow) |
+| `B` | Review | Star / unstar the current word |
+| `⌘Z` / `Ctrl+Z` | Review | Undo the last review |
+| `H` | AI Mentor (not typing) | Request the next hint |
+| `Alt+H` | AI Mentor | Request a hint while the answer box has focus |
+| `R` / `Alt+R` | AI Mentor | Next challenge after an answer |
+| `Space` / `Enter` | Dictation | Replay audio / advance |
+| `/` | Library → Dictionary | Focus the search input |
+| `Esc` | Dialogs / Modals | Close modal, dismiss palette, or exit focus mode |
+
+The same list is always available inside the app with `?` (it is the source of truth).
 
 ---
 
@@ -146,11 +181,14 @@ pnpm start
 
 Run the comprehensive unit test suite:
 ```bash
-# Run unit tests with Vitest (11 suites, 76 tests)
+# Run unit tests with Vitest
 pnpm test
 
 # Run tests in watch mode
 pnpm test:watch
+
+# Run with a coverage report
+pnpm test:coverage
 
 # Run linter
 pnpm lint

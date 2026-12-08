@@ -41,14 +41,22 @@ export function parseHash(hash: string): RouteState {
     case 'deck':
     case 'coach':
       return { view: head, deckId: null, libraryTab, progressTab, searchQuery: '' }
-    case 'library':
+    case 'library': {
+      // A hand-edited/partial percent escape (e.g. #/library/%E0%A4%A) makes
+      // decodeURIComponent throw. An exception here used to abort the whole
+      // route-sync effect, leaving navigation dead for the page load.
+      let deckId: string | null = null
+      if (parts[1]) {
+        try { deckId = decodeURIComponent(parts[1]) } catch { deckId = parts[1] }
+      }
       return {
         view: parts[1] ? 'library-deck' : 'library',
-        deckId: parts[1] ? decodeURIComponent(parts[1]) : null,
+        deckId,
         libraryTab,
         progressTab,
         searchQuery: parts[1] ? '' : searchQuery,
       }
+    }
     case 'progress':
       return { view: 'progress', deckId: null, libraryTab, progressTab, searchQuery: '' }
     case 'today':

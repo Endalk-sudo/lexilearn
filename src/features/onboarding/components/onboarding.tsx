@@ -47,6 +47,7 @@ export function Onboarding() {
   const [step, setStep] = useState(0)
   const [goal, setGoal] = useState(10)
   const primaryRef = useRef<HTMLButtonElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
   const { v, t } = useMotionSafe()
 
   useEffect(() => {
@@ -67,14 +68,27 @@ export function Onboarding() {
     if (!open) return
     const id = window.setTimeout(() => primaryRef.current?.focus(), 120)
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') void finish()
+      if (e.key === 'Escape') { e.stopPropagation(); void finish(); return }
+      if (e.key !== 'Tab') return
+      // Keep Tab/Shift+Tab inside the modal; plain role="dialog" does not
+      // trap focus, so keyboard users otherwise reach controls behind it.
+      const focusables = dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+      if (!focusables?.length) return
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
+      else if (!dialogRef.current?.contains(document.activeElement)) { e.preventDefault(); first.focus() }
     }
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
+    const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     return () => {
       window.clearTimeout(id)
-      window.removeEventListener('keydown', onKey)
-      document.body.style.overflow = ''
+      window.removeEventListener('keydown', onKey, true)
+      document.body.style.overflow = previousOverflow
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
@@ -103,6 +117,7 @@ export function Onboarding() {
 
   return (
     <div
+      ref={dialogRef}
       className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"

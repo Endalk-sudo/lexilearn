@@ -10,11 +10,11 @@ import { SearchPalette } from '@/components/search-palette'
 import { KeyboardShortcutsDialog } from '@/components/keyboard-shortcuts-dialog'
 import { ACCENT_THEMES, syncAccentHue, syncStudyPrefs, useAppStore, type ViewName } from '@/lib/store'
 import { cn } from '@/lib/utils'
-import { api } from '@/lib/api'
-import { isSoundEnabled, playSound, toggleSound, useSoundState } from '@/lib/feel'
+import { playSound, toggleSound, useSoundState } from '@/lib/feel'
 import { useMotionSafe } from '@/lib/motion'
 import { useCountUp } from '@/hooks/use-count-up'
 import { isTypingTarget } from '@/hooks/use-shortcuts'
+import { useNavCounts } from '@/lib/nav-counts'
 
 /** The five flat destinations. Nothing else is ever a tab. */
 export const PRIMARY_TABS: { view: ViewName; label: string; icon: React.ElementType }[] = [
@@ -24,28 +24,6 @@ export const PRIMARY_TABS: { view: ViewName; label: string; icon: React.ElementT
   { view: 'library', label: 'Library', icon: BookOpen },
   { view: 'progress', label: 'Progress', icon: TrendingUp },
 ]
-
-function useNavCounts() {
-  const view = useAppStore((s) => s.view)
-  const [counts, setCounts] = useState({ due: 0, fresh: 0, streak: 0 })
-  useEffect(() => {
-    let live = true
-    const pull = () =>
-      api
-        .getDashboardStats()
-        .then((s) => {
-          if (live) setCounts({ due: s.dueCount, fresh: s.newCount, streak: s.streak })
-        })
-        .catch(() => {})
-    pull()
-    const id = window.setInterval(pull, 30000)
-    return () => {
-      live = false
-      window.clearInterval(id)
-    }
-  }, [view])
-  return counts
-}
 
 function subscribeOnline(onChange: () => void) {
   window.addEventListener('online', onChange)
@@ -130,7 +108,7 @@ export function AppSidebar() {
         return
       }
 
-      if (e.key === 'm' && !e.metaKey && !e.ctrlKey) {
+      if (e.key === 'm' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault()
         toggleSound()
         return

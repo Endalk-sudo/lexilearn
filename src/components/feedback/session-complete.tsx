@@ -60,6 +60,8 @@ export function SessionComplete({
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
+      // A modal stacked on top of the completion screen owns these keys.
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
 
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault()

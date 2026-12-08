@@ -97,7 +97,7 @@ function OverviewPanel() {
   const [showAllLogs, setShowAllLogs] = useState(false)
   const [visibleLogCount, setVisibleLogCount] = useState(25)
   const navigate = useAppStore((s) => s.navigate)
-  const { v, t } = useMotionSafe()
+  const { t } = useMotionSafe()
 
   useEffect(() => {
     let live = true

@@ -4,7 +4,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { deck, category, wordCategory, word, srsCard, reviewLog, appStat, errorLog, practiceMaterial, mentorProject, mentorBranch, mentorNode, mentorAttempt, mentorErrorCard, mentorProfile, mentorSkillMastery, mentorKnowledge, mentorWeeklyReport, mentorTurn, pronunciationAttempt, naturalnessAttempt, mentorSession } from '@/db/schema'
-import { eq, gte, lte, and, isNull, asc, desc, sql, inArray, exists, type SQL } from 'drizzle-orm'
+import { eq, gte, lte, and, isNull, asc, desc, sql, inArray, exists } from 'drizzle-orm'
 import { calculateSm2, GRADE_XP, type Grade } from '@/lib/srs'
 import { clampLimit, decodeCursor, encodeCursor } from '@/lib/paging'
 import { dayKey } from '@/lib/date'
@@ -13,7 +13,8 @@ import { z } from 'zod'
 import type { WordDTO, SrsCardDTO, CategoryDTO } from '@/lib/api'
 import { getStats, setStat, wordHasNoSrsCard, getDashboardStats, getAnalytics } from '@/server/stats'
 import { assertSameOrigin } from '@/server/csrf'
-import { isRateLimited } from '@/server/rate-limit'
+import { createRateLimiter, isRateLimited } from '@/server/rate-limit'
+import { isLanAiAllowed, safeLocalBaseUrl } from '@/server/url-guard'
 import { generateNextNode, evaluateAttempt, getMentorOverview, ensureMentorSeed, buildWeeklyCoachReport, evaluatePronunciation, evaluateNaturalness } from '@/features/coach/server/mentor-agent'
 
 // ---------- Helpers ----------
@@ -21,6 +22,12 @@ import { generateNextNode, evaluateAttempt, getMentorOverview, ensureMentorSeed,
 /** Rows per deck-detail page, and the hard ceiling a caller may request. */
 const DECK_PAGE_SIZE = 30
 const DECK_PAGE_MAX = 100
+
+// Reads get a much larger budget than writes: scrolling, search debounce and
+// the nav poller are chatty, while the host allowlist already blocks
+// cross-site scraping. This exists to stop a runaway client loop, not to gate
+// normal use.
+const readLimiter = createRateLimiter(60_000, 1200)
 
 async function fetchCategoriesForWords(wordIds: string[]): Promise<Map<string, CategoryDTO[]>> {
   const map = new Map<string, CategoryDTO[]>()
@@ -248,7 +255,9 @@ function extractCategoryNames(w: BulkWord): string[] {
  * — up to 2000 statements inside a 1000-word import's write lock.
  * Matching stays case-insensitive, keyed by lowercase name.
  */
-function resolveCategoryIds(tx: any, names: string[]): Map<string, string> {
+type SqliteTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+function resolveCategoryIds(tx: SqliteTx, names: string[]): Map<string, string> {
   const byLower = new Map<string, string>()
   const wanted = [...new Set(names.map((n) => n.trim()).filter(Boolean))]
   if (wanted.length === 0) return byLower
@@ -340,8 +349,16 @@ export async function GET(req: NextRequest) {
   const action = url.searchParams.get('action') || ''
   const deckId = url.searchParams.get('deckId')
   const categoryId = url.searchParams.get('categoryId')
-  const limit = parseInt(url.searchParams.get('limit') || '20', 10)
-  const query = url.searchParams.get('query') || ''
+  // Reads are still protected: cross-site GETs must not be able to scrape the
+  // local database, and an unbounded `limit` must not turn one request into a
+  // full-table scan. `limit` uses the same clamp as the paged deck endpoint.
+  const blocked = assertSameOrigin(req)
+  if (blocked) return blocked
+  if (readLimiter.check('get')) {
+    return NextResponse.json({ error: 'Rate limit exceeded. Try again later.' }, { status: 429 })
+  }
+  const limit = clampLimit(url.searchParams.get('limit'), 20, 100)
+  const query = (url.searchParams.get('query') || '').slice(0, 200)
 
   try {
     switch (action) {
@@ -652,10 +669,16 @@ export async function GET(req: NextRequest) {
         }, { headers: { 'Cache-Control': 'private, max-age=60' } })
       }
 
-      case 'mentorOverview': {
-        const overview = await getMentorOverview()
-        return NextResponse.json(overview)
-      }
+      // These actions write to SQLite and/or call a (possibly paid) AI
+      // provider. They are POST-only so the CSRF guard and rate limiter cover
+      // them, and a prefetch or an <img> tag cannot trigger them. See the POST
+      // switch below for their implementations.
+      case 'mentorOverview':
+      case 'mentorProfile':
+      case 'mentorNodeNext':
+      case 'mentorWeeklyReport':
+      case 'ollamaStatus':
+        return NextResponse.json({ error: 'This action requires POST' }, { status: 405 })
 
       case 'mentorBranch': {
         const branchId = url.searchParams.get('branchId')
@@ -671,27 +694,9 @@ export async function GET(req: NextRequest) {
         return NextResponse.json(branch)
       }
 
-      case 'mentorNodeNext': {
-        const branchId = url.searchParams.get('branchId')
-        if (!branchId) return NextResponse.json({ error: 'branchId required' }, { status: 400 })
-        const node = await generateNextNode(branchId)
-        return NextResponse.json(node)
-      }
-
       case 'mentorDueErrors': {
         const errors = await db.select().from(mentorErrorCard).where(lte(mentorErrorCard.dueAt, new Date())).orderBy(asc(mentorErrorCard.dueAt)).limit(30)
         return NextResponse.json(errors)
-      }
-
-      case 'mentorProfile': {
-        await ensureMentorSeed()
-        const [profile, mastery] = await Promise.all([db.select().from(mentorProfile).where(eq(mentorProfile.id, 1)).get(), db.select().from(mentorSkillMastery).orderBy(asc(mentorSkillMastery.mastery))])
-        return NextResponse.json({ profile, mastery })
-      }
-
-      case 'mentorWeeklyReport': {
-        const result = await buildWeeklyCoachReport()
-        return NextResponse.json(result)
       }
 
       case 'mentorPronunciationHistory': {
@@ -702,12 +707,6 @@ export async function GET(req: NextRequest) {
       case 'mentorNaturalnessHistory': {
         const items = await db.select().from(naturalnessAttempt).orderBy(desc(naturalnessAttempt.createdAt)).limit(20)
         return NextResponse.json(items.map(x=>({id:x.id,input:x.input,score:x.score,verdict:x.verdict,native:x.native,alternatives:JSON.parse(x.alternatives||'[]'),explanation:x.explanation,createdAt:x.createdAt})))
-      }
-
-      case 'ollamaStatus': {
-        const { checkOllamaStatus } = await import('@/features/coach/server/ollama')
-        const status = await checkOllamaStatus()
-        return NextResponse.json(status)
       }
 
       case 'search': {
@@ -934,15 +933,15 @@ export async function POST(req: NextRequest) {
   const blocked = assertSameOrigin(req)
   if (blocked) return blocked
 
-  // Rate limit by IP to prevent a buggy client from flooding the server.
-  const ip = req.headers.get('x-forwarded-for') ?? 'localhost'
-  if (isRateLimited(ip)) {
+  // One bucket for the whole local app. Never key on X-Forwarded-For: it is a
+  // client-controlled header, so rotating it defeats the limiter entirely.
+  if (isRateLimited('post')) {
     return NextResponse.json({ error: 'Rate limit exceeded. Try again later.' }, { status: 429 })
   }
 
   const url = new URL(req.url)
   const action = url.searchParams.get('action') || ''
-  let body: any = {}
+  let body: unknown = {}
   try { body = await req.json() } catch {}
 
   try {
@@ -1168,7 +1167,17 @@ export async function POST(req: NextRequest) {
           await setStat('geminiApiKey', patch.geminiApiKey.trim())
         }
         if (patch.geminiModel !== undefined) await setStat('geminiModel', patch.geminiModel.trim())
-        if (patch.ollamaBaseUrl !== undefined) await setStat('ollamaBaseUrl', patch.ollamaBaseUrl.trim())
+        if (patch.ollamaBaseUrl !== undefined) {
+          // Never persist an arbitrary URL: it would route every later mentor
+          // prompt (and the learner's answers) to an attacker-controlled host.
+          let base: string
+          try {
+            base = safeLocalBaseUrl(patch.ollamaBaseUrl, isLanAiAllowed())
+          } catch (e) {
+            return NextResponse.json({ error: (e as Error).message }, { status: 400 })
+          }
+          await setStat('ollamaBaseUrl', base)
+        }
         if (patch.ollamaModel !== undefined) await setStat('ollamaModel', patch.ollamaModel.trim())
         return NextResponse.json({ ok: true })
       }
@@ -1188,11 +1197,19 @@ export async function POST(req: NextRequest) {
           const cfg = await getAiConfig()
           apiKey = parsed.data.provider === 'openrouter' ? cfg.openRouterApiKey : cfg.geminiApiKey
         }
+        let baseUrl = parsed.data.baseUrl
+        if (parsed.data.provider === 'ollama' && baseUrl) {
+          try {
+            baseUrl = safeLocalBaseUrl(baseUrl, isLanAiAllowed())
+          } catch (e) {
+            return NextResponse.json({ ok: false, message: (e as Error).message }, { status: 400 })
+          }
+        }
         const result = await testAiConnection({
           provider: parsed.data.provider,
           apiKey,
           model: parsed.data.model,
-          baseUrl: parsed.data.baseUrl,
+          baseUrl,
         })
         return NextResponse.json(result)
       }
@@ -1335,20 +1352,28 @@ export async function POST(req: NextRequest) {
           mentorSkillMastery, mentorErrorCard, mentorTurn, mentorSession,
           practiceMaterial, errorLog, mentorProfile, mentorProject,
         ]
+        // Only progress counters are reset. Settings live in the same table —
+        // including the user's AI provider keys — and deleting them as a side
+        // effect of "reset progress" silently lost credentials (F-505).
+        const progressKeys = [
+          'streak', 'longestStreak', 'lastSessionDate', 'totalXp',
+          'totalReviews', 'totalCorrect', 'achievements',
+          'streakShieldUsedDate', 'challengeClaimedDate',
+        ]
+        const initialStats: Record<string, string> = {
+          streak: '0', longestStreak: '0', lastSessionDate: '', totalXp: '0',
+          totalReviews: '0', totalCorrect: '0', achievements: '[]',
+          streakShieldUsedDate: '', challengeClaimedDate: '',
+        }
         db.transaction((tx) => {
           tx.delete(reviewLog).run()
           tx.delete(srsCard).run()
-          tx.delete(appStat).run()
+          tx.delete(appStat).where(inArray(appStat.key, progressKeys)).run()
           for (const t of mentorTables) tx.delete(t).run()
 
-          const initialStats: Record<string, string> = {
-            streak: '0', longestStreak: '0', lastSessionDate: '', totalXp: '0',
-            dailyGoal: '20', ttsVoice: '', ttsRate: '1', theme: 'system',
-            totalReviews: '0', totalCorrect: '0', achievements: '[]', streakShieldUsedDate: '', challengeClaimedDate: '',
-          }
           tx.insert(appStat).values(
             Object.entries(initialStats).map(([key, value]) => ({ key, value }))
-          ).run()
+          ).onConflictDoUpdate({ target: appStat.key, set: { value: sql`excluded.value` } }).run()
           // The mentor profile row is a singleton (id = 1); getMentorOverview
           // recreates it via ensureMentorSeed, but seeding it here keeps the
           // post-reset state identical to a fresh install.
@@ -1377,6 +1402,33 @@ export async function POST(req: NextRequest) {
         const { buildExplainPrompt, ollamaChat, MENTOR_SYSTEM } = await import('@/features/coach/server/ollama')
         const response = await ollamaChat([{ role:'system', content:MENTOR_SYSTEM }, { role:'user', content:buildExplainPrompt(parsed.data.query.trim(), parsed.data.context) }])
         return NextResponse.json({ response })
+      }
+
+      // Read-shaped actions that also seed rows or call a provider are POSTs:
+      // that keeps the CSRF guard and rate limiter in front of every write.
+      case 'mentorOverview': {
+        await ensureMentorSeed()
+        return NextResponse.json(await getMentorOverview())
+      }
+
+      case 'mentorProfile': {
+        await ensureMentorSeed()
+        const [profile, mastery] = await Promise.all([
+          db.select().from(mentorProfile).where(eq(mentorProfile.id, 1)).get(),
+          db.select().from(mentorSkillMastery).orderBy(asc(mentorSkillMastery.mastery)),
+        ])
+        return NextResponse.json({ profile, mastery })
+      }
+
+      case 'mentorNodeNext': {
+        const parsed = MentorNextBody.safeParse(body)
+        if (!parsed.success) return NextResponse.json({ error: 'branchId required' }, { status: 400 })
+        return NextResponse.json(await generateNextNode(parsed.data.branchId))
+      }
+
+      case 'ollamaStatus': {
+        const { checkOllamaStatus } = await import('@/features/coach/server/ollama')
+        return NextResponse.json(await checkOllamaStatus())
       }
 
       case 'mentorProject': {
@@ -1481,7 +1533,10 @@ export async function POST(req: NextRequest) {
         } else if (mode === 'explain') {
           responseText = await ollamaChat([{role:'system' as const, content:MENTOR_SYSTEM},{role:'user' as const, content:buildExplainPrompt(parsed.data.query!, parsed.data.context)}])
         } else return NextResponse.json({ error:'unknown mentor mode' }, {status:400})
-        await db.insert(mentorSession).values({ mode, title: parsed.data.title || mode, prompt: JSON.stringify(parsed.data).slice(0, 2000), response: responseText.slice(0, 15000), metadata: parsed.data.metadata ? JSON.stringify(parsed.data.metadata) : null }).catch(() => {})
+        // Metadata is arbitrary client JSON: cap the serialised size before it
+        // is persisted, just like prompt and response.
+        const metadata = parsed.data.metadata ? JSON.stringify(parsed.data.metadata).slice(0, 4000) : null
+        await db.insert(mentorSession).values({ mode, title: parsed.data.title || mode, prompt: JSON.stringify(parsed.data).slice(0, 2000), response: responseText.slice(0, 15000), metadata }).catch(() => {})
         return NextResponse.json({response:responseText})
       }
 

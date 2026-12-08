@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import dynamic from 'next/dynamic'
 import { AnimatePresence, motion } from 'framer-motion'
 import { AppSidebar, MobileTabs, MobileTopBar, ShellOverlays } from '@/components/app-shell'
@@ -72,12 +72,22 @@ export default function Home() {
   const view = useAppStore((s) => s.view)
   const deckId = useAppStore((s) => s.deckId)
   const { v, t } = useMotionSafe()
+  const mainRef = useRef<HTMLElement>(null)
+  const firstView = useRef(true)
 
   useRouteSync()
 
   useEffect(() => {
     window.scrollTo({ top: 0 })
   }, [view, deckId])
+
+  useEffect(() => {
+    // A view swap replaces the whole <main> subtree. Without moving focus,
+    // keyboard and screen-reader users keep operating the nav button they just
+    // activated while the content behind it has changed.
+    if (firstView.current) { firstView.current = false; return }
+    mainRef.current?.focus({ preventScroll: true })
+  }, [view])
 
   useEffect(() => {
     document.title = `${VIEW_TITLES[view]} · LexiLearn`
@@ -109,7 +119,8 @@ export default function Home() {
       <div className="flex min-w-0 flex-1 flex-col">
         <MobileTopBar />
         <LaptopTopNav />
-        <main id="main" tabIndex={-1} className="flex-1 pb-28 focus:outline-none md:pb-12">
+        <main ref={mainRef} id="main" tabIndex={-1} className="flex-1 pb-28 focus:outline-none md:pb-12">
+          <span role="status" aria-live="polite" className="sr-only">{VIEW_TITLES[view]}</span>
           <div className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6 sm:py-7 lg:px-8">
             {/* sync, not wait: the old view must not hold the new one hostage
                 for a full exit animation on every tab switch. */}

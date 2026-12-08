@@ -1,18 +1,16 @@
 {
   "name": "lexilearn",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "scripts": {
-    "dev": "next dev -p 8000 2>&1 | tee dev.log",
+    "dev": "next dev -p 8000 -H 127.0.0.1 2>&1 | tee dev.log",
     "build": "next build && cp -r .next/static .next/standalone/.next/ && cp -r public .next/standalone/",
-    "start": "NODE_ENV=production node .next/standalone/server.js 2>&1 | tee server.log",
+    "start": "HOSTNAME=${LEXILEARN_HOST:-127.0.0.1} NODE_ENV=production node .next/standalone/server.js 2>&1 | tee server.log",
     "lint": "eslint .",
     "db:push": "drizzle-kit push",
     "db:seed": "tsx scripts/seed.ts",
     "db:verify": "tsx scripts/verify-db.ts",
     "db:backfill": "tsx scripts/backfill-activity.ts",
-    "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate",
     "db:reset": "tsx scripts/reset-db.ts && drizzle-kit push",
     "e2e": "python3 tests/e2e/test_phased.py",
     "e2e:deep": "python3 tests/e2e/test_deep_integration.py",
@@ -81,15 +79,8 @@
     "zod": "^4.0.2",
     "zustand": "^5.0.6"
   },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "better-sqlite3",
-      "sharp",
-      "@swc/core",
-      "@parcel/watcher"
-    ]
-  },
   "devDependencies": {
+    "@vitest/coverage-v8": "^3.2.4",
     "@tailwindcss/postcss": "^4",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "26.1.2",

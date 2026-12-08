@@ -51,7 +51,28 @@ describe('parseCsv', () => {
     expect(rows[0]).toMatchObject({ word: 'apple', definition: 'a fruit', categories: 'food | health' })
   })
 
-  it('parses the docs/ CEFR deck format: underscored headers behind a Rank column', () => {
+  it('parses the bundled docs/ CEFR deck header', () => {
+    const rows = parseCsv(
+      'word,pos,definition,example,ipa,cefr,synonyms,antonyms,amharic,categories\n' +
+        'abstain from,verb,"To restrain oneself from something.","Three members abstained from the vote.",/əbˈsteɪn/,B2,"refrain from | forgo","indulge in",መተው,food | health',
+    )
+    expect(rows).toEqual([
+      {
+        word: 'abstain from',
+        pos: 'verb',
+        definition: 'To restrain oneself from something.',
+        example: 'Three members abstained from the vote.',
+        ipa: '/əbˈsteɪn/',
+        cefr: 'B2',
+        synonyms: 'refrain from | forgo',
+        antonyms: 'indulge in',
+        amharic: 'መተው',
+        categories: 'food | health',
+      },
+    ])
+  })
+
+  it('parses aliased underscored headers behind a Rank column', () => {
     const rows = parseCsv(
       'Rank,Word,Part_Of_Speech,CEFR_Level,Definition,Example_Sentence,Contextual_Meaning\n' +
         '1,abstain from,verb,B2,"To restrain oneself from something.",Three members abstained from the vote.,refrain from | forgo',

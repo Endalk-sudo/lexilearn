@@ -59,8 +59,8 @@ export function KeyboardShortcutsDialog({
     {
       category: 'AI Coach & Mentor',
       items: [
-        { keys: ['h'], description: 'Request a hint (while answering)' },
-        { keys: ['r'], description: 'Next challenge, after a question is answered' },
+        { keys: ['h'], description: 'Request a hint (when not typing)', note: 'Alt+H also works while the answer box has focus' },
+        { keys: ['r'], description: 'Next challenge, after an answer', note: 'Alt+R also works while a field has focus' },
         { keys: [modKey, 'Enter'], description: 'Submit your coach answer', note: 'in the AI Coach text box' },
       ],
     },
@@ -74,6 +74,7 @@ export function KeyboardShortcutsDialog({
         { keys: ['4'], description: 'Grade: Easy (Instant recall)' },
         { keys: ['r'], description: 'Replay audio (normal speed)' },
         { keys: ['s'], description: 'Replay audio (slow speed)' },
+        { keys: ['b'], description: 'Star / unstar the current word', note: 'M is reserved for global sound mute' },
         { keys: [modKey, 'Z'], description: 'Undo last review' },
       ],
     },

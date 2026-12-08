@@ -14,7 +14,7 @@
  *   centered line instead of wrapping mid-word or overflowing.
  */
 
-import { useCallback, useState } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 import { useAppStore } from '@/lib/store'
 import { cn } from '@/lib/utils'
 
@@ -29,20 +29,30 @@ export function useStudyPrefs() {
 
 const HINTS_KEY = 'lexilearn-hints-shown'
 
+function subscribeHints(callback: () => void) {
+  window.addEventListener('lexilearn-hints-changed', callback)
+  return () => window.removeEventListener('lexilearn-hints-changed', callback)
+}
+
+function readHints(): boolean {
+  try {
+    return sessionStorage.getItem(HINTS_KEY) !== '1'
+  } catch {
+    return true
+  }
+}
+
 /** True until the first "got it" of this tab session. Persists across cards. */
 export function useFirstCardHints(): [boolean, () => void] {
-  const [show, setShow] = useState<boolean>(() => {
-    try {
-      return sessionStorage.getItem(HINTS_KEY) !== '1'
-    } catch {
-      return true
-    }
-  })
+  // Storage is an external store: useSyncExternalStore gives the server a
+  // stable snapshot (true) and lets the client read the real value after
+  // hydration, instead of producing a mismatching first render.
+  const show = useSyncExternalStore(subscribeHints, readHints, () => true)
   const dismiss = useCallback(() => {
     try {
       sessionStorage.setItem(HINTS_KEY, '1')
     } catch {}
-    setShow(false)
+    window.dispatchEvent(new Event('lexilearn-hints-changed'))
   }, [])
   return [show, dismiss]
 }

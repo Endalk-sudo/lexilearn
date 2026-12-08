@@ -84,10 +84,12 @@ export function SearchPalette({ open, onClose }: { open: boolean; onClose: () =>
       setActive(0)
       inputRef.current?.focus()
     }, 30)
+    const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     return () => {
       window.clearTimeout(id)
-      document.body.style.overflow = ''
+      // Restore the previous value: onboarding may still be locking scroll.
+      document.body.style.overflow = previousOverflow
       restoreRef.current?.focus?.()
     }
   }, [open])

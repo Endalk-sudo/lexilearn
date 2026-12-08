@@ -6,7 +6,6 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
-  Key,
   Cpu,
   ExternalLink,
   Eye,
@@ -14,7 +13,7 @@ import {
   Server,
   Zap,
 } from 'lucide-react'
-import { api, type Settings } from '@/lib/api'
+import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -33,7 +32,7 @@ import {
   DialogDescription,
 } from '@/components/ui/dialog'
 import { toast } from 'sonner'
-import { cn } from '@/lib/utils'
+import { cn, errorMessage } from '@/lib/utils'
 
 export const POPULAR_MODELS = {
   openrouter: [
@@ -99,7 +98,10 @@ export function AiProviderSettingsForm({ onSaved, compact = false }: AiProviderS
   }, [])
 
   useEffect(() => {
-    loadSettings()
+    // Defer the first read so loading state paints before its async setState
+    // chain starts (React 19 cascading-render rule).
+    const id = window.setTimeout(() => void loadSettings(), 0)
+    return () => window.clearTimeout(id)
   }, [loadSettings])
 
   const effectiveProvider = provider === 'auto'
@@ -127,8 +129,8 @@ export function AiProviderSettingsForm({ onSaved, compact = false }: AiProviderS
       } else {
         toast.error(res.message)
       }
-    } catch (e: any) {
-      setTestResult({ ok: false, message: e.message || 'Test failed' })
+    } catch (e) {
+      setTestResult({ ok: false, message: errorMessage(e, 'Test failed') })
       toast.error('Connection test failed')
     } finally {
       setTesting(false)
@@ -176,7 +178,7 @@ export function AiProviderSettingsForm({ onSaved, compact = false }: AiProviderS
         <Select
           value={provider}
           onValueChange={(val) => {
-            setProvider(val as any)
+            setProvider(val as 'auto' | 'ollama' | 'openrouter' | 'gemini')
             setTestResult(null)
           }}
         >

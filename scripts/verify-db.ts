@@ -1,50 +1,95 @@
-// Drizzle migration smoke test — exercises representative queries against the real DB.
-// Run: npx tsx scripts/verify-db.ts
+// Database integrity + smoke verification.
+// Run: pnpm db:verify
+//
+// Unlike the old script, every check below can fail the process. It exits 1
+// with a list of failures instead of printing "PASSED" unconditionally.
 import Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
-import { eq, lte, notExists, asc, like, sql } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { resolveDbPath } from '../src/db/env'
 import * as s from '../src/db/schema'
 
-const sqlite = new Database(resolveDbPath())
+const sqlite = new Database(resolveDbPath(), { readonly: true })
 const db = drizzle(sqlite, { schema: s })
 
-async function main() {
-  const decks = await db.select().from(s.deck)
-  console.log('decks:', decks.length, decks.map((d) => d.name).join(' | '))
-
-  const words = await db.select().from(s.word).limit(3)
-  console.log('word sample:', words[0]?.word, '| createdAt is Date:', words[0]?.createdAt instanceof Date, '| value:', words[0]?.createdAt)
-
-  const wSrs = await db.select({ w: s.word, srs: s.srsCard }).from(s.word).leftJoin(s.srsCard, eq(s.srsCard.wordId, s.word.id)).limit(3)
-  console.log('word+srs join rows:', wSrs.length, '| first has srs:', !!wSrs[0]?.srs)
-
-  const due = await db.$count(s.srsCard, lte(s.srsCard.nextReview, new Date()))
-  console.log('due cards count:', due)
-
-  const dueCards = await db.select({ c: s.srsCard, w: s.word }).from(s.srsCard)
-    .innerJoin(s.word, eq(s.srsCard.wordId, s.word.id))
-    .where(lte(s.srsCard.nextReview, new Date()))
-    .orderBy(asc(s.srsCard.nextReview)).limit(3)
-  console.log('due cards fetched:', dueCards.length, '| first word:', dueCards[0]?.w.word)
-
-  const noSrs = await db.$count(s.word, notExists(db.select({ d: sql`1` }).from(s.srsCard).where(eq(s.srsCard.wordId, s.word.id))))
-  console.log('new words (no srs card):', noSrs)
-
-  const searched = await db.select().from(s.word).where(like(s.word.word, '%a%')).limit(3)
-  console.log('search (contains "a"):', searched.length > 0 ? 'ok' : 'EMPTY')
-
-  const stats = await db.select().from(s.appStat).limit(6)
-  console.log('app stats keys:', stats.map((x) => x.key).join(','))
-
-  const profile = await db.select().from(s.mentorProfile).where(eq(s.mentorProfile.id, 1)).get()
-  console.log('mentor profile:', profile ? 'exists' : 'none (seeded lazily at runtime)')
-
-  const branch = await db.query.mentorBranch.findFirst({ with: { project: true, nodes: { with: { attempts: { with: { feedback: true } } } } } })
-  console.log('mentor branch RQB:', branch ? `${branch.title} | project=${branch.project?.name} | nodes=${branch.nodes.length}` : 'none yet')
-
-  console.log('ALL SMOKE TESTS PASSED')
-  sqlite.close()
+const failures: string[] = []
+function check(name: string, ok: boolean, detail = '') {
+  console.log(`${ok ? '  ✓' : '  ✗'} ${name}${detail ? ` — ${detail}` : ''}`)
+  if (!ok) failures.push(name)
 }
 
-main().catch((e) => { console.error('SMOKE FAILED:', e); process.exit(1) })
+const EXPECTED_TABLES = 24
+
+async function main() {
+  console.log('Database verification\n')
+
+  const integrity = sqlite.pragma('integrity_check', { simple: true })
+  check('PRAGMA integrity_check', integrity === 'ok', String(integrity))
+
+  const fk = sqlite.pragma('foreign_key_check') as unknown[]
+  check('PRAGMA foreign_key_check', fk.length === 0, `${fk.length} violation(s)`)
+
+  const tables = sqlite
+    .prepare("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'")
+    .all() as { name: string }[]
+  check(`schema tables (expected ${EXPECTED_TABLES})`, tables.length === EXPECTED_TABLES, `${tables.length} found`)
+
+  const deckCount = await db.$count(s.deck)
+  check('decks exist', deckCount > 0, `${deckCount} deck(s)`)
+
+  const wordCount = await db.$count(s.word)
+  check('words exist', wordCount > 0, `${wordCount.toLocaleString('en-US')} word(s)`)
+
+  const missingRequired = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(s.word)
+    .where(sql`${s.word.word} = '' or ${s.word.definitions} is null or ${s.word.cefr} is null`)
+    .get()
+  check('every word has word/definitions/cefr', (missingRequired?.n ?? 0) === 0, `${missingRequired?.n ?? 0} incomplete`)
+
+  const orphanWords = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(s.word)
+    .leftJoin(s.deck, eq(s.word.deckId, s.deck.id))
+    .where(sql`${s.deck.id} is null`)
+    .get()
+  check('no orphaned words', (orphanWords?.n ?? 0) === 0, `${orphanWords?.n ?? 0} orphan(s)`)
+
+  const duplicateWords = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(
+      db
+        .select({ word: s.word.word, deckId: s.word.deckId })
+        .from(s.word)
+        .groupBy(s.word.word, s.word.deckId)
+        .having(sql`count(*) > 1`)
+        .as('dupes')
+    )
+    .get()
+  check('no duplicate headwords within a deck', (duplicateWords?.n ?? 0) === 0, `${duplicateWords?.n ?? 0} duplicate group(s)`)
+
+  const search = await db
+    .select()
+    .from(s.word)
+    .where(sql`instr(lower(${s.word.word}), 'a') > 0`)
+    .limit(1)
+  check('search returns a result for "a"', search.length > 0)
+
+  const due = await db.$count(s.srsCard, sql`${s.srsCard.nextReview} <= ${Date.now()}`)
+  console.log(`  · due cards: ${due}`)
+  console.log(`  · new words: ${wordCount - (await db.$count(s.srsCard))}`)
+
+  if (failures.length) {
+    console.error(`\n❌ ${failures.length} check(s) failed: ${failures.join(', ')}`)
+    process.exit(1)
+  }
+  console.log('\n✅ All database checks passed.')
+}
+
+main()
+  .then(() => sqlite.close())
+  .catch((e) => {
+    console.error('VERIFICATION FAILED:', e)
+    try { sqlite.close() } catch {}
+    process.exit(1)
+  })

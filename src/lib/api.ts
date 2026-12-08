@@ -60,7 +60,7 @@ async function getJSON<T>(action: string, params: Record<string, string | number
   }
 }
 
-async function postJSON<T>(action: string, body: any): Promise<T> {
+async function postJSON<T>(action: string, body: unknown): Promise<T> {
   const url = new URL(BASE, window.location.origin)
   url.searchParams.set('action', action)
   const res = await fetch(url.toString(), {
@@ -343,7 +343,9 @@ export const api = {
     return r
   }),
   indexMentorKnowledge: () => postJSON<{ ok: boolean; indexed: number; total: number }>('mentorIndexKnowledge', {}),
-  getOllamaStatus: () => getJSON<{ available: boolean; provider?: 'ollama' | 'openrouter' | 'gemini' | 'none'; model?: string; models: string[]; error?: string }>('ollamaStatus'),
+  // Status checks can call the configured provider, so this is a POST like
+  // every other action that may perform I/O beyond a plain read.
+  getOllamaStatus: () => postJSON<{ available: boolean; provider?: 'ollama' | 'openrouter' | 'gemini' | 'none'; model?: string; models: string[]; error?: string }>('ollamaStatus', {}),
   testAiConnection: (params: {
     provider: 'ollama' | 'openrouter' | 'gemini'
     apiKey?: string

@@ -21,6 +21,15 @@ const nextConfig: NextConfig = {
         source: "/_next/static/:path*",
         headers: [{ key: "Cache-Control", value: "public, max-age=31536000, immutable" }],
       },
+      {
+        // A local app should not be frameable or MIME-sniffed by another page.
+        source: "/:path*",
+        headers: [
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "Referrer-Policy", value: "no-referrer" },
+        ],
+      },
     ];
   },
   // src/db/env.ts resolves the database path from process.cwd(), which makes
@@ -43,11 +52,15 @@ const nextConfig: NextConfig = {
       "./src/**/*",
       "./tests/**/*",
       "./scripts/**/*",
+      "./docs/**/*",
       "./*.md",
       "./dev.log",
       "./tsconfig.tsbuildinfo",
       "./drizzle.config.ts",
       "./components.json",
+      "./next.config.ts",
+      "./next-env.d.ts",
+      "./pnpm-lock.yaml",
     ],
   },
 };

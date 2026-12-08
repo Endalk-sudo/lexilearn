@@ -14,7 +14,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { EmptyState } from '@/components/feedback/empty-state'
 import { PageHeader } from '@/components/layout/page-header'
-import { cn } from '@/lib/utils'
+import { cn, errorMessage } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useAppStore } from '@/lib/store'
 import { speak } from '@/lib/tts'
@@ -27,6 +27,21 @@ type Branch = { id:string; title:string; focusTag:string; mode:string; difficult
 type Report = { summary:string; strengths:string[]; weaknesses:string[]; top_errors:{pattern:string;count:number;example:string}[]; confidence:{average:number;calibration:string}; next_focus:string[]; action_plan:string[] }
 type PronResult = { accuracy:number; missingWords:string[]; extraWords:string[]; verdict:string; feedback:string; focus:string }
 type NaturalResult = { score:number; verdict:string; native:string; alternatives:string[]; explanation:string }
+
+// Vendor SpeechRecognition typings are not in lib.dom; keep the surface minimal.
+type SpeechEvent = {
+  resultIndex: number
+  results: { length: number; [index: number]: { 0: { transcript: string }; isFinal: boolean } }
+}
+type RecognitionLike = {
+  lang: string; interimResults: boolean; continuous: boolean
+  onstart?: () => void; onresult?: (event: SpeechEvent) => void
+  onerror?: () => void; onend?: () => void; start: () => void
+}
+type SpeechWindow = Window & {
+  SpeechRecognition?: new () => RecognitionLike
+  webkitSpeechRecognition?: new () => RecognitionLike
+}
 
 const GROUPS = [
   { name:'Grammar', tags:['past_tense','articles','prepositions','conditionals','modals'] },
@@ -57,15 +72,15 @@ export function CoachLabView() {
   const [listening,setListening]=useState(false)
   const [pron,setPron]=useState<PronResult|null>(null)
   const [pronLoading,setPronLoading]=useState(false)
-  const { v, t } = useMotionSafe()
+  const { v } = useMotionSafe()
 
   const load = useCallback(async()=>{
     setLoading(true); setLoadError('')
     try {
-      const r=await fetch('/api/lexilearn?action=mentorOverview',{cache:'no-store'})
+      const r=await fetch('/api/lexilearn?action=mentorOverview',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',cache:'no-store'})
       const d=await r.json(); if(!r.ok) throw new Error(d.error||'Could not load Insights')
       setMastery(d.mastery||[]); setBranches(d.branches||[])
-    } catch(e:any){ toast.error(e.message||'Could not load Insights'); setLoadError(e.message||'Could not load Insights') }
+    } catch(e){ const m=errorMessage(e,'Could not load Insights'); toast.error(m); setLoadError(m) }
     finally{setLoading(false)}
   },[])
   const didInitRef = useRef(false)
@@ -82,18 +97,18 @@ export function CoachLabView() {
       const d=await r.json(); if(!r.ok) throw new Error(d.error||'Could not generate report')
       setReport(d.report); toast.success(d.cached?'Loaded this week’s report':'Weekly report generated')
     }
-    catch(e:any){ toast.error(e.message||'Report generation failed') }
+    catch(e){ toast.error(errorMessage(e,'Report generation failed')) }
     finally{setReportLoading(false)}
   }
 
   function startListening(){
-    const w=window as any
+    const w=window as SpeechWindow
     const Recognition=w.SpeechRecognition||w.webkitSpeechRecognition
     if(!Recognition){toast.error('Speech recognition is not supported in this browser. Try Chrome or Edge.'); return}
     const rec=new Recognition()
     rec.lang='en-US'; rec.interimResults=true; rec.continuous=false
     rec.onstart=()=>{setListening(true); setPron(null)}
-    rec.onresult=(event:any)=>{ let final=''; let interim=''; for(let i=event.resultIndex;i<event.results.length;i++){const tr=event.results[i][0].transcript; event.results[i].isFinal?final+=tr:interim+=tr} setTranscript(prev=>final ? final : interim) }
+    rec.onresult=(event:SpeechEvent)=>{ let final=''; let interim=''; for(let i=event.resultIndex;i<event.results.length;i++){const tr=event.results[i][0].transcript; if(event.results[i].isFinal) final+=tr; else interim+=tr} setTranscript(()=>final ? final : interim) }
     rec.onerror=()=>{setListening(false);toast.error('I could not hear that clearly. Try again in a quiet place.')}
     rec.onend=()=>setListening(false)
     rec.start()
@@ -102,13 +117,13 @@ export function CoachLabView() {
   async function evaluatePron(){
     if(!target.trim()||!transcript.trim()) return
     setPronLoading(true)
-    try{const r=await fetch('/api/lexilearn?action=mentorPronunciation',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target,transcript})}); const d=await r.json(); if(!r.ok) throw new Error(d.error||'Pronunciation evaluation failed'); setPron(d)}catch(e:any){toast.error(e.message||'Pronunciation evaluation failed')}finally{setPronLoading(false)}
+    try{const r=await fetch('/api/lexilearn?action=mentorPronunciation',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target,transcript})}); const d=await r.json(); if(!r.ok) throw new Error(d.error||'Pronunciation evaluation failed'); setPron(d)}catch(e){toast.error(errorMessage(e,'Pronunciation evaluation failed'))}finally{setPronLoading(false)}
   }
 
   async function evaluateNatural(){
     if(!naturalInput.trim()) return
     setNaturalLoading(true)
-    try{const r=await fetch('/api/lexilearn?action=mentorNaturalness',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({input:naturalInput})}); const d=await r.json(); if(!r.ok) throw new Error(d.error||'Naturalness check failed'); setNatural(d)}catch(e:any){toast.error(e.message||'Naturalness check failed')}finally{setNaturalLoading(false)}
+    try{const r=await fetch('/api/lexilearn?action=mentorNaturalness',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({input:naturalInput})}); const d=await r.json(); if(!r.ok) throw new Error(d.error||'Naturalness check failed'); setNatural(d)}catch(e){toast.error(errorMessage(e,'Naturalness check failed'))}finally{setNaturalLoading(false)}
   }
 
   const get = (tag:string)=>mastery.find(x=>x.tag===tag)?.mastery ?? 0.5
@@ -327,7 +342,7 @@ export function CoachLabView() {
                 {pron.focus&&<div className="text-xs text-muted-foreground">Focus next: <span className="font-semibold text-foreground">{pron.focus}</span></div>}
               </motion.div>
             )}
-            {typeof window !== 'undefined' && !(window as any).SpeechRecognition && !(window as any).webkitSpeechRecognition && <p className="text-xs text-muted-foreground">Speech recognition is unavailable in this browser. Chrome or Edge is recommended for the full speaking loop.</p>}
+            {typeof window !== 'undefined' && !(window as SpeechWindow).SpeechRecognition && !(window as SpeechWindow).webkitSpeechRecognition && <p className="text-xs text-muted-foreground">Speech recognition is unavailable in this browser. Chrome or Edge is recommended for the full speaking loop.</p>}
           </CardContent>
         </Card>
 
@@ -380,7 +395,7 @@ export function CoachLabView() {
   </div>
 }
 
-function MiniStat({icon:Icon,label,value}:{icon:any;label:string;value:string}){
+function MiniStat({icon:Icon,label,value}:{icon:React.ElementType;label:string;value:string}){
   return (
     <div className="rounded-2xl surface-inset p-3.5 border-none">
       <Icon className="h-4 w-4 text-primary"/>

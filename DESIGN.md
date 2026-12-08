@@ -1,6 +1,6 @@
 # LexiLearn — Product & Interface Design Specification (`DESIGN.md`)
 
-**Product Version:** 0.4.0  
+**Product Version:** 0.4.1
 **Design Philosophy:** "Quiet Focus" · Tactile Neumorphism (Soft UI) · Local-First Ergonomics  
 **Last Updated:** October 2026  
 
@@ -261,7 +261,7 @@ Learning is fortified when sensory feedback confirms action:
   - Instant live filter as the user types with keyboard shortcut navigation.
 
 ### 5.6 AI Coach & Mentor
-- **Purpose**: Local, private conversational English practice and naturalness correction via Ollama.
+- **Purpose**: Private conversational English practice and naturalness correction. Local Ollama by default, with optional OpenRouter/Gemini keys configured in Settings.
 - **Two depths, one destination** (`SegmentedControl`, `coach.tsx:29-38`):
   - **Mentor** — the daily drill. A branch is one `focusTag` track at a chosen difficulty
     ceiling (Lv 1–5). Each answer is self-corrected, then scored on grammar, spelling,
@@ -272,7 +272,7 @@ Learning is fortified when sensory feedback confirms action:
     coach report (strengths / weaknesses / next focus / action plan), Pronunciation Gym
     and the Naturalness Engine (score, verdict, native version, 2 alternatives).
 - **10 focus tracks**: Past tense · Articles · Prepositions · Collocations · Word choice · Naturalness · Spelling · Pronunciation · Conditionals · Modals.
-- **100% On-Device**: all prompts hit a local LLM (`OLLAMA_MODEL`, default `qwen3:8b`) with zero cloud data transmission.
+- **On-device by default**: prompts hit a local LLM (`OLLAMA_MODEL`, default `qwen3:8b`). Choosing OpenRouter or Gemini in Settings is the only path that sends prompts off the machine, and it requires the user's own key.
 
 ### 5.7 Progress & Analytics
 - **Purpose**: Clear visualization of compounding memory growth.
@@ -317,11 +317,11 @@ LexiLearn treats the keyboard as a first-class citizen alongside mobile touch:
 | **Learn (typing)** | `Alt+R` / `Ctrl+Space`, `Alt+H` / `Ctrl+H` | Replay audio · hint, then reveal-and-skip |
 | **Review** | `Space` or `Enter` | Reveal the card; once revealed, a quick **Good** grade |
 | **Review** | `1`, `2`, `3`, `4` | Grade: Again, Hard, Good, Easy |
-| **Review** | `r`, `s`, `m`, `⌘Z` / `Ctrl+Z` | Replay audio · replay slow · star word · undo last grade |
+| **Review** | `r`, `s`, `b`, `⌘Z` / `Ctrl+Z` | Replay audio · replay slow · star word · undo last grade |
 | **Dictation** | `Alt+R`/`Ctrl+Space`, `Alt+S`/`Ctrl+Shift+Space`, `Alt+H`/`Ctrl+H` | Replay · replay slow · hint, while typing |
 | **Dictation (between items)** | `Space`/`r`, `s`, `Enter` | Replay · replay slow · submit / next item |
 | **Dictation (start)** | `1`–`4` | Adaptive · Foundation · Building · Fluent |
-| **Mentor** | `h`, `r` | Hint for the current question · next challenge after feedback |
+| **Mentor** | `h`, `r` (or `Alt+H`, `Alt+R` while typing) | Hint for the current question · next challenge after feedback |
 | **Mentor** | `⌘+Enter` or `Ctrl+Enter` | Submit your answer from the coach text box |
 | **Library** | `/`, `↑`/`↓`, `Enter`, `Esc` | Focus search · move selection · open word · clear search |
 | **Drill-in** | `Escape` | Leave focus mode → Deck detail → Dictation (focus mode wins) |

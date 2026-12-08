@@ -88,7 +88,6 @@ function DecksPanel() {
   const navigate = useAppStore((s) => s.navigate)
   const setDictationDeckId = useAppStore((s) => s.setDictationDeckId)
   const setStudyDeckId = useAppStore((s) => s.setStudyDeckId)
-  const { v, t } = useMotionSafe()
 
   const deckIdSet = useMemo(() => new Set(decks.map((d) => d.id)), [decks])
   const rootDecks = useMemo(
@@ -117,11 +116,10 @@ function DecksPanel() {
   }
 
   const load = useCallback(async () => {
-    setLoading(true)
-    setLoadError(false)
     try {
       const data = await api.getDecks()
       setDecks(data)
+      setLoadError(false)
     } catch {
       setLoadError(true)
     } finally {
@@ -129,27 +127,12 @@ function DecksPanel() {
     }
   }, [])
 
+  // One loader for mount and for post-mutation refreshes — no duplicate
+  // synchronous setState in the effect body.
   useEffect(() => {
-    let active = true
-    setLoading(true)
-    setLoadError(false)
-    api.getDecks()
-      .then((data) => {
-        if (active) {
-          setDecks(data)
-          setLoading(false)
-        }
-      })
-      .catch(() => {
-        if (active) {
-          setLoadError(true)
-          setLoading(false)
-        }
-      })
-    return () => {
-      active = false
-    }
-  }, [])
+    const id = window.setTimeout(() => void load(), 0)
+    return () => window.clearTimeout(id)
+  }, [load])
 
   const removeDeck = async (id: string) => {
     try {
@@ -314,12 +297,14 @@ function DecksPanel() {
                         </span>
                         <div className="space-y-1.5">
                           {children.map((sub) => (
-                            <div
+                            <button
                               key={sub.id}
+                              type="button"
                               onClick={() => navigate('library-deck', { deckId: sub.id })}
-                              className="flex items-center justify-between gap-2 p-2.5 rounded-2xl surface-inset border-none transition-all cursor-pointer group hover:shadow-neu-sm active:shadow-neu-pressed"
+                              aria-label={`Open sub-deck ${sub.name}`}
+                              className="flex w-full items-center justify-between gap-2 p-2.5 rounded-2xl surface-inset border-none transition-all cursor-pointer group hover:shadow-neu-sm active:shadow-neu-pressed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                             >
-                              <div className="min-w-0 flex-1">
+                              <div className="min-w-0 flex-1 text-left">
                                 <span className="block truncate text-xs font-semibold text-foreground group-hover:text-primary transition-colors">
                                   {sub.name}
                                 </span>
@@ -327,8 +312,8 @@ function DecksPanel() {
                                   {sub.wordCount} words
                                 </span>
                               </div>
-                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground group-hover:text-primary transition-colors shrink-0" />
-                            </div>
+                              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground group-hover:text-primary transition-colors shrink-0" aria-hidden="true" />
+                            </button>
                           ))}
                         </div>
                       </div>
@@ -1086,6 +1071,13 @@ const STATUS_VARIANT: Record<string, 'outline' | 'soft' | 'success' | 'warning'>
 
 /** Words requested per deck-detail page. Matches the server default. */
 const DECK_PAGE_SIZE = 30
+/**
+ * Hard ceiling on rows kept in the DOM. The seeded decks hold thousands of
+ * words; without a cap, scrolling to the end mounted every row (each with
+ * badges and three buttons) and the tab crawled. Refining the search is the
+ * path to anything past this window.
+ */
+const MAX_RENDERED_ROWS = 300
 
 type DeckWord = DeckDetail['words'][number]
 
@@ -1236,7 +1228,8 @@ export function DeckDetailView() {
   }, [])
 
   useEffect(() => {
-    void refreshCategories()
+    const id = window.setTimeout(() => void refreshCategories(), 0)
+    return () => window.clearTimeout(id)
   }, [refreshCategories])
 
   // Filtering happens server-side, so keystrokes are debounced into one
@@ -1281,6 +1274,7 @@ export function DeckDetailView() {
 
   const loadMore = useCallback(async () => {
     if (!deckId || inFlightRef.current || !cursorRef.current) return
+    if (rows.length >= MAX_RENDERED_ROWS) return
     const seq = seqRef.current
     inFlightRef.current = true
     setLoadingMore(true)
@@ -1315,12 +1309,13 @@ export function DeckDetailView() {
       inFlightRef.current = false
       if (seqRef.current === seq) setLoadingMore(false)
     }
-  }, [deckId, debouncedFilter, activeCategoryId])
+  }, [deckId, debouncedFilter, activeCategoryId, rows.length])
 
   // Re-runs on first load, on every filter change, and on deck switch.
   useEffect(() => {
     if (!deckId) return
-    void loadFirstPage()
+    const id = window.setTimeout(() => void loadFirstPage(), 0)
+    return () => window.clearTimeout(id)
   }, [loadFirstPage, deckId])
 
   // Infinite scroll. `pagesLoaded` is in the deps on purpose: re-subscribing
@@ -1328,7 +1323,7 @@ export function DeckDetailView() {
   // page too short to push the sentinel out of view keeps loading until it is.
   useEffect(() => {
     const el = sentinelRef.current
-    if (!el || !hasMore || loading || loadingMore) return
+    if (!el || !hasMore || loading || loadingMore || rows.length >= MAX_RENDERED_ROWS) return
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) void loadMore()
@@ -1337,7 +1332,7 @@ export function DeckDetailView() {
     )
     io.observe(el)
     return () => io.disconnect()
-  }, [hasMore, pagesLoaded, loading, loadingMore, loadMore])
+  }, [hasMore, pagesLoaded, loading, loadingMore, loadMore, rows.length])
 
   const removeWord = async (wordId: string) => {
     // Optimistic: drop the row and keep scroll position and the loaded window.
@@ -1675,6 +1670,12 @@ export function DeckDetailView() {
                 Retry
               </Button>
             </div>
+          )}
+
+          {hasMore && rows.length >= MAX_RENDERED_ROWS && (
+            <p className="py-2 text-center text-xs text-muted-foreground num" role="status">
+              Showing the first {MAX_RENDERED_ROWS} words — use search to narrow the deck.
+            </p>
           )}
 
           {!hasMore && rows.length > 0 && !filtering && (

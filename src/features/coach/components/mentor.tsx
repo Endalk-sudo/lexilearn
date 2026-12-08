@@ -18,7 +18,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { PageHeader } from '@/components/layout/page-header'
 import { EmptyState } from '@/components/feedback/empty-state'
 import { Pressable } from '@/components/feedback/pressable'
-import { cn } from '@/lib/utils'
+import { cn, errorMessage } from '@/lib/utils'
 import { toast } from 'sonner'
 import { fadeUp, revealBlock, springSoft, useMotionSafe } from '@/lib/motion'
 import { buzz, playSend, playSound, typeFeelFromKey } from '@/lib/feel'
@@ -31,6 +31,13 @@ import { AiProviderModal } from './ai-provider-settings'
 type Branch = { id:string; title:string; focusTag:string; mode:string; difficultyCeiling:number; locked:boolean; createdAt:string }
 type Node = { id:string; branchId:string; kind:string; prompt:string; expectedPatterns:string; hints:string; targetTags:string; difficulty:number }
 type Feedback = { scores:Record<string,number>; corrections:{wrong:string;right:string;type:string}[]; diff:{text:string;status:'ok'|'error'|'fix';fix?:string}[]; explanation:string; native_version:string; follow_up:string; mastery_delta:Record<string,number> }
+type Diagnosis = {
+  root_cause?: string
+  error_types?: string[]
+  recommended_action?: string
+  confidence?: number
+  evidence?: string[]
+} | null
 type Overview = { project:{id:string;name:string;goal:string|null}; branches:Branch[]; mastery:{tag:string;mastery:number;attempts:number;correct:number}[]; dueErrors:{id:string;tag:string;errorType:string;wrong:string;right:string;context:string}[] }
 
 const MODE_OPTIONS = [
@@ -105,13 +112,11 @@ export function MentorView() {
   const [answer, setAnswer] = useState('')
   const [confidence, setConfidence] = useState(3)
   const [hintLevel, setHintLevel] = useState(0)
-  const [hint, setHint] = useState('')
   const [hintsList, setHintsList] = useState<{ level: number; text: string }[]>([])
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [selfCorrecting, setSelfCorrecting] = useState(false)
   const [selfCorrection, setSelfCorrection] = useState('')
-  const [diagnosis, setDiagnosis] = useState<any>(null)
-  const [attemptId, setAttemptId] = useState('')
+  const [diagnosis, setDiagnosis] = useState<Diagnosis>(null)
   const [loading, setLoading] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -139,25 +144,25 @@ export function MentorView() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const r = await fetch('/api/lexilearn?action=mentorOverview', { cache:'no-store' })
+      const r = await fetch('/api/lexilearn?action=mentorOverview', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}', cache:'no-store' })
       if (!r.ok) throw new Error((await r.json()).error || 'Failed to load Mentor')
       const data = await r.json() as Overview
       setOverview(data)
       setBranchId(prev => prev || data.branches[0]?.id || '')
       api.getOllamaStatus().then(setOllamaStatus).catch(() => setOllamaStatus({ available: false, models: [] }))
-    } catch (e:any) { toast.error(e.message || 'Could not load Mentor') }
+    } catch (e) { toast.error(errorMessage(e, 'Could not load Mentor')) }
     finally { setLoading(false) }
   }, [])
 
   const nextQuestion = useCallback(async (id = branchId) => {
     if (!id) return
-    setSubmitting(true); setFeedback(null); setDiagnosis(null); setHint(''); setHintLevel(0); setHintsList([]); setAnswer(''); setSelfCorrecting(false); setSelfCorrection(''); setFollowUpAnswer(''); setFollowUpSent(false)
+    setSubmitting(true); setFeedback(null); setDiagnosis(null); setHintLevel(0); setHintsList([]); setAnswer(''); setSelfCorrecting(false); setSelfCorrection(''); setFollowUpAnswer(''); setFollowUpSent(false)
     try {
       const r = await fetch('/api/lexilearn?action=mentorNext', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({branchId:id}) })
       const data = await r.json()
       if (!r.ok) throw new Error(data.error || 'Could not create next question')
       setNode(data); setTimeout(()=>answerRef.current?.focus(),100)
-    } catch(e:any){ toast.error(e.message || 'Mentor could not create a question') }
+    } catch(e){ toast.error(errorMessage(e, 'Mentor could not create a question')) }
     finally { setSubmitting(false) }
   }, [branchId])
 
@@ -184,15 +189,22 @@ export function MentorView() {
     keyStateRef.current = { node, feedback, selfCorrecting, requestHint, nextQuestion }
   })
 
-  // 'h' for a hint and 'r' for the next challenge are deliberately ignored while
-  // the user is typing in any field, and never fire with modifiers held.
+  // Plain 'h'/'r' work when focus is outside a text field. Alt+H / Alt+R are
+  // the typing-safe equivalents: the answer box is auto-focused for the whole
+  // answering phase, so without them the documented hint shortcut never fired.
   useEffect(() => {
-    const onKey = (e:KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return
-      if (isTypingTarget(e.target)) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey) return
+      const key = e.key.toLowerCase()
       const s = keyStateRef.current
-      if (e.key.toLowerCase()==='h' && s.node && !s.feedback && !s.selfCorrecting) { e.preventDefault(); s.requestHint() }
-      if (e.key.toLowerCase()==='r' && s.feedback) { e.preventDefault(); s.nextQuestion() }
+      if (e.altKey) {
+        if (key === 'h' && s.node && !s.feedback && !s.selfCorrecting) { e.preventDefault(); s.requestHint() }
+        if (key === 'r' && s.feedback) { e.preventDefault(); s.nextQuestion() }
+        return
+      }
+      if (isTypingTarget(e.target)) return
+      if (key === 'h' && s.node && !s.feedback && !s.selfCorrecting) { e.preventDefault(); s.requestHint() }
+      if (key === 'r' && s.feedback) { e.preventDefault(); s.nextQuestion() }
     }
     window.addEventListener('keydown', onKey); return ()=>window.removeEventListener('keydown', onKey)
   }, [])
@@ -207,10 +219,10 @@ export function MentorView() {
     try {
       const r = await fetch('/api/lexilearn?action=mentorHint', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({nodeId:node.id, level}) })
       const d = await r.json(); if(!r.ok) throw new Error(d.error || 'Hint failed')
-      setHintLevel(d.level); setHint(d.text)
+      setHintLevel(d.level)
       setHintsList(prev => [...prev.filter(h => h.level !== d.level), { level: d.level, text: d.text }])
       playSound('xp')
-    } catch(e:any){ toast.error(e.message || 'Hint failed') }
+    } catch(e){ toast.error(errorMessage(e, 'Hint failed')) }
   }
 
   async function submit() {
@@ -226,11 +238,11 @@ export function MentorView() {
     try {
       const r = await fetch('/api/lexilearn?action=mentorAttempt', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ nodeId:node.id, answer:answer.trim(), confidence, hintLevel, selfCorrect:selfCorrection.trim() }) })
       const d = await r.json(); if(!r.ok) throw new Error(d.error || 'Evaluation failed')
-      setAttemptId(d.attemptId); setFeedback(d.feedback); setDiagnosis(d.diagnosis); setSelfCorrecting(false); await load()
+      setFeedback(d.feedback); setDiagnosis(d.diagnosis); setSelfCorrecting(false); await load()
       const pct = Math.round((d.score ?? 0)*100)
       if ((d.score ?? 0) >= 0.75) { playSound('correct'); buzz('success') } else { playSound('wrong'); buzz('light') }
       toast.success(`+${d.xpGain ?? 0} XP · ${pct}% learning score`)
-    } catch(e:any){ toast.error(e.message || 'Mentor could not evaluate the answer') }
+    } catch(e){ toast.error(errorMessage(e, 'Mentor could not evaluate the answer')) }
     finally { setSubmitting(false) }
   }
 
@@ -250,7 +262,7 @@ export function MentorView() {
       const d = await r.json(); if(!r.ok) throw new Error(d.error || 'Could not create branch')
       setShowBranchMaker(false); setBranchTitle(''); await load(); setBranchId(d.id)
       playSound('levelup'); toast.success('New learning branch created')
-    } catch(e:any){ toast.error(e.message || 'Branch creation failed') }
+    } catch(e){ toast.error(errorMessage(e, 'Branch creation failed')) }
     finally { setCreating(false) }
   }
 
@@ -313,7 +325,6 @@ export function MentorView() {
         />
         <BranchMaker
           show={showBranchMaker}
-          overview={overview}
           state={{ branchTitle, focusTag, branchMode, difficulty }}
           setters={{ setBranchTitle, setFocusTag, setBranchMode, setDifficulty }}
           creating={creating}
@@ -445,7 +456,7 @@ export function MentorView() {
         </motion.button>
       )}
 
-      <BranchMaker show={showBranchMaker} overview={overview} state={{ branchTitle, focusTag, branchMode, difficulty }} setters={{ setBranchTitle, setFocusTag, setBranchMode, setDifficulty }} creating={creating} onCreate={createBranch}/>
+      <BranchMaker show={showBranchMaker} state={{ branchTitle, focusTag, branchMode, difficulty }} setters={{ setBranchTitle, setFocusTag, setBranchMode, setDifficulty }} creating={creating} onCreate={createBranch}/>
 
       <Card className="overflow-hidden surface rounded-3xl border-none">
         <CardContent className="p-5 sm:p-7">
@@ -764,7 +775,7 @@ function FeedbackView({
   feedback, diagnosis, answer, followUpAnswer, setFollowUpAnswer, followUpSent, onSendFollowUp, onExplain, explainMore, setExplainMore, explainLoading, onNext, onSpeak,
 }: {
   feedback: Feedback
-  diagnosis: any
+  diagnosis: Diagnosis
   answer: string
   followUpAnswer: string
   setFollowUpAnswer: (v: string) => void
@@ -962,9 +973,8 @@ function Metric({label,value}:{label:string;value:number}) {
   )
 }
 
-function BranchMaker({ show, overview, state, setters, creating, onCreate }: {
+function BranchMaker({ show, state, setters, creating, onCreate }: {
   show:boolean
-  overview:Overview
   state:{ branchTitle:string; focusTag:string; branchMode:string; difficulty:string }
   setters:{ setBranchTitle:(v:string)=>void; setFocusTag:(v:string)=>void; setBranchMode:(v:string)=>void; setDifficulty:(v:string)=>void }
   creating:boolean

@@ -70,9 +70,10 @@ const COLUMN_ALIASES: Record<string, keyof ParsedWord> = {
 /**
  * Fold a raw header cell to its alias lookup key so snake_case, kebab-case and
  * spaced variants all resolve: `Part_Of_Speech` / `part-of-speech` /
- * `Part of Speech` → `part of speech`. The curated CEFR decks in `docs/` ship
- * `Rank,Word,Part_Of_Speech,CEFR_Level,Definition,Example_Sentence,
- * Contextual_Meaning`, which underscored headers miss entirely.
+ * `Part of Speech` → `part of speech`. The bundled CEFR decks in `docs/` use
+ * `word,pos,definition,example,ipa,cefr,synonyms,antonyms,amharic,categories`,
+ * and imports may also use underscored/aliased variants such as
+ * `Word,Part_Of_Speech,CEFR_Level,Example_Sentence`.
  */
 function normalizeHeader(cell: string): string {
   return cell

@@ -135,7 +135,7 @@ LexiLearn uses a **dual-lighting, soft-embossed Neumorphic (Soft UI)** design sy
 ## Testing
 
 ```bash
-pnpm test              # unit tests (vitest run — 11 test suites, 76 tests)
+pnpm test              # unit tests (vitest run)
 pnpm test:watch        # unit tests in watch mode
 pnpm test:coverage     # unit tests with coverage report
 pnpm e2e:isolated      # ALL four e2e suites against a throwaway db clone
@@ -149,11 +149,12 @@ pnpm e2e:shots         # list the latest screenshots in /tmp/e2e-shots
 Unit tests cover pure functions only: the SM-2 algorithm (`lib/srs.ts`), local
 day keys (`lib/date.ts`), the keyset cursor (`lib/paging.ts`), the hash router
 (`lib/router.ts`), the shared shortcut classifier (`hooks/use-shortcuts.ts`),
-the per-IP rate limiter (`server/rate-limit.ts`), the dictation diff/grade
+the rate-limiter factory (`server/rate-limit.ts`), the dictation diff/grade
 ladder (`features/dictation/lib/dictation.ts`), the CSV parser and POS key
 (`features/library/lib/`), the AI coach provider contract
 (`features/coach/__tests__/ai-provider.test.ts`), and the spelling fit tiers
-(`features/study/ui/study-scale.ts`). All 76 unit tests run cleanly in ~2 seconds.
+(`features/study/ui/study-scale.ts`), and the outbound URL guard
+(`server/url-guard.ts`). The suite runs cleanly in a few seconds.
 
 `scripts/e2e-isolated.sh` clones `db/custom.db` to a temp file and boots the
 standalone server with `LEXILEARN_DB_URL` pointed at the clone, so grading real
@@ -169,15 +170,33 @@ uploads `/tmp/e2e-shots` as the `e2e-screenshots` artifact.
 
 ## Security
 
-- **CSRF protection**: `src/server/csrf.ts` rejects cross-site POST requests
-  via `Sec-Fetch-Site` and `Origin` vs `Host` header checks.
-- **Rate limiting**: `src/server/rate-limit.ts` provides a per-IP sliding
-  window (100 req/min) to prevent a buggy client from flooding the server.
+- **CSRF / host guard**: `src/server/csrf.ts` checks `Sec-Fetch-Site`,
+  `Origin` vs `Host`, **and** an allowlist of local hostnames (loopback plus
+  `LEXILEARN_ALLOWED_HOSTS`). The host check matters because `Origin == Host`
+  alone is defeated by DNS rebinding.
+- **Local binding**: `pnpm dev` and `pnpm start` bind `127.0.0.1` by default
+  (`LEXILEARN_HOST` opts into `0.0.0.0`). The API has no accounts, so exposing
+  it on a network is an explicit decision.
+- **POST-only mutations**: every action that writes to SQLite or calls a
+  provider (mentor generation, weekly report, status checks, seeding) is a
+  POST, so a prefetch, an `<img>` tag, or a service-worker replay cannot
+  trigger it.
+- **Rate limiting**: `src/server/rate-limit.ts` is a per-process sliding
+  window (300 req/min) keyed by a fixed local bucket — never by the
+  client-controlled `X-Forwarded-For` header.
+- **SSRF guard**: `src/server/url-guard.ts` accepts only a bare http(s)
+  loopback origin for Ollama. Private-network AI hosts require
+  `LEXILEARN_ALLOW_LAN_AI=1`, and provider output is size-bounded before it is
+  persisted.
+- **Prompt-injection boundary**: learner text and retrieved evidence are
+  wrapped in `<learner_data>` with an explicit data-only instruction, while
+  structured output is still validated by Zod (with string/array caps).
 - **Input validation**: All POST bodies are validated with Zod schemas before
   reaching the database. The `mentor` action was the last unvalidated endpoint
-  and now has a proper `MentorBody` schema.
+  and now has a proper `MentorBody` schema. GET `limit` params are clamped.
 - **Error handling**: API error responses don't leak internal details in
-  production (`NODE_ENV=production`).
+  production (`NODE_ENV=production`), and upstream provider error text is
+  truncated.
 
 ## Performance
 
@@ -205,12 +224,11 @@ uploads `/tmp/e2e-shots` as the `e2e-screenshots` artifact.
   `NaturalnessAttempt(createdAt)`. Redundant prefix/duplicate indexes were
   dropped (`Word(deckId)`, `Word(word)`, `MentorAttempt(branchId)`,
   `MentorSession(mode)`, the two `MentorTurn` singles) — every index taxes
-  every write. Note:
-  `drizzle-kit push` is currently broken (fails with "index already exists"
-  even on an untouched tree), so schema index changes must also be applied
-  to `db/custom.db` by hand (`CREATE/DROP INDEX IF EXISTS`) until that is
-  fixed. Three declared indexes (`ReviewLog(deckId, reviewedAt)` among them)
-  had in fact never reached the live DB for this reason.
+  every write. Schema changes ship through `pnpm db:push` (`drizzle-kit push`);
+  this is a push-only project — there is no migration history table, and the
+  former `db:generate`/`db:migrate` scripts were removed because they could
+  not baseline an already-pushed database. Verify the live schema with
+  `pnpm db:verify` after a push.
 - **Queries**: The `decks` endpoint uses a single `GROUP BY` instead of
   fetching every word row into JS. Dashboard and analytics queries are
   range-bounded or aggregated in SQL.

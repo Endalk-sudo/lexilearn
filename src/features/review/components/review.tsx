@@ -18,6 +18,7 @@ import { buzz, playSound } from '@/lib/feel'
 import { calculateSm2, GRADE_XP, type Grade, type SrsCard } from '@/lib/srs'
 import { resumeIndexFor, saveResume } from '@/lib/resume'
 import { isTypingTarget } from '@/hooks/use-shortcuts'
+import { useSpeakingTimer } from '@/hooks/use-speaking-timer'
 import { gradeEnter, gradeExit, listItem, stagger, useMotionSafe } from '@/lib/motion'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
@@ -101,7 +102,7 @@ export function ReviewView() {
   const [levelAfter, setLevelAfter] = useState('')
   const [streak, setStreak] = useState(0)
   const [newAfter, setNewAfter] = useState(0)
-  const [speaking, setSpeaking] = useState(false)
+  const { speaking, markSpeaking } = useSpeakingTimer()
   // Read bookmark state from localStorage — use lazy initialization to avoid
   // synchronous setState in effect (React 19 best practice).
   const [bookmarked, setBookmarked] = useState(() => {
@@ -233,23 +234,21 @@ export function ReviewView() {
     if (lastSpokenWordIdRef.current === current.word.id) return
     lastSpokenWordIdRef.current = current.word.id
     const id = window.setTimeout(() => {
-      setSpeaking(true)
-      setTimeout(() => setSpeaking(false), 1400)
+      markSpeaking()
       speak(current.word.word, { voice: ttsVoice, rate: ttsRate })
     }, 200)
     return () => window.clearTimeout(id)
-  }, [autoSpeak, current, done, loading, ttsVoice, ttsRate])
+  }, [autoSpeak, current, done, loading, ttsVoice, ttsRate, markSpeaking])
 
   const playAudio = useCallback((slow = false) => {
     if (!current) return
     playSound('tap')
-    setSpeaking(true)
-    setTimeout(() => setSpeaking(false), 1400)
+    markSpeaking()
     const rate = slow ? 0.72 : (ttsRate || 1)
     if (!speak(current.word.word, { voice: ttsVoice, rate })) {
       toast.error('Pronunciation is unavailable in this browser.')
     }
-  }, [current, ttsRate, ttsVoice])
+  }, [current, markSpeaking, ttsRate, ttsVoice])
 
   const toggleBookmark = useCallback(() => {
     if (!current) return
@@ -406,8 +405,9 @@ export function ReviewView() {
         return
       }
 
-      // Star: M toggles the bookmark on the current word
-      if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      // Star: B toggles the bookmark. M is reserved globally for sound mute —
+      // the two used to fire together and muted audio on every star press.
+      if (e.key.toLowerCase() === 'b' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault()
         toggleBookmark()
         return
@@ -832,7 +832,7 @@ export function ReviewView() {
                 </span>
                 <span className="flex items-center gap-1.5">
                   <kbd className="rounded-md border border-white/60 dark:border-white/10 bg-card px-1.5 py-0.5 font-mono text-[11px] font-semibold text-foreground shadow-neu-sm">
-                    M
+                    B
                   </kbd>
                   <span>Star</span>
                 </span>

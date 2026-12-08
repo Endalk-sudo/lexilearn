@@ -1,14 +1,14 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import {
   BookOpen, BrainCircuit, ChevronRight, Compass,
   Ear, Flame, GraduationCap, Keyboard, Layers, PanelLeftClose, PanelLeftOpen, Search,
   Sparkles, Volume2, VolumeX,
 } from 'lucide-react'
 import { useAppStore, VIEW_TITLES, type ViewName } from '@/lib/store'
-import { api, type DashboardStats } from '@/lib/api'
-import { isSoundEnabled, playSound, toggleSound, useSoundState } from '@/lib/feel'
+import { useNavCounts } from '@/lib/nav-counts'
+import { playSound, toggleSound, useSoundState } from '@/lib/feel'
 import { cn } from '@/lib/utils'
 import { isTypingTarget } from '@/hooks/use-shortcuts'
 
@@ -19,23 +19,8 @@ export function LaptopTopNav() {
   const setShortcutsOpen = useAppStore((s) => s.setShortcutsOpen)
   const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed)
   const toggleSidebar = useAppStore((s) => s.toggleSidebar)
-  const [stats, setStats] = useState<DashboardStats | null>(null)
+  const counts = useNavCounts()
   const soundOn = useSoundState()
-
-  useEffect(() => {
-    let live = true
-    const pull = () => {
-      api.getDashboardStats().then((s) => {
-        if (live) setStats(s)
-      }).catch(() => {})
-    }
-    pull()
-    const id = setInterval(pull, 30000)
-    return () => {
-      live = false
-      clearInterval(id)
-    }
-  }, [view])
 
   // Keyboard Escape navigation: exit focus mode first, then go back to the
   // parent view. Focus mode wins while active — it is the modal-looking mode.
@@ -60,8 +45,8 @@ export function LaptopTopNav() {
   }, [view, navigate])
 
   const QUICK_MODES: { view: ViewName; label: string; icon: React.ElementType; count?: number }[] = [
-    { view: 'review', label: 'Review', icon: BrainCircuit, count: stats?.dueCount },
-    { view: 'learn', label: 'Learn', icon: GraduationCap, count: stats?.newCount },
+    { view: 'review', label: 'Review', icon: BrainCircuit, count: counts.due },
+    { view: 'learn', label: 'Learn', icon: GraduationCap, count: counts.fresh },
     { view: 'dictation', label: 'Dictate', icon: Ear },
     { view: 'deck', label: 'Deck', icon: Layers },
     { view: 'library', label: 'Library', icon: BookOpen },
@@ -184,10 +169,10 @@ export function LaptopTopNav() {
         </button>
 
         {/* Live Streak indicator */}
-        {stats?.streak ? (
+        {counts.streak ? (
           <div className="flex h-8.5 items-center gap-1.5 rounded-xl border border-border/70 bg-card px-2.5 text-xs font-bold text-streak shadow-neu-sm">
             <Flame className="h-3.5 w-3.5 fill-current" />
-            <span className="num">{stats.streak}d</span>
+            <span className="num">{counts.streak}d</span>
           </div>
         ) : null}
 

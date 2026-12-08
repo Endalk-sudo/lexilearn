@@ -1,32 +1,40 @@
-import { describe, it, expect, beforeEach } from 'vitest'
-import { isRateLimited, getRateLimitRemaining } from '@/server/rate-limit'
+import { describe, it, expect } from 'vitest'
+import { createRateLimiter } from '@/server/rate-limit'
 
 describe('rate limiter', () => {
-  beforeEach(() => {
-    // Reset the rate limiter state between tests
-    // The module uses a Map that persists, so we need to clear it
-    // by importing fresh or using a reset function
-  })
-
   it('allows requests under the limit', () => {
-    const key = 'test-client-1'
-    expect(isRateLimited(key)).toBe(false)
-    expect(isRateLimited(key)).toBe(false)
+    const limiter = createRateLimiter(60_000, 3)
+    expect(limiter.check('client')).toBe(false)
+    expect(limiter.check('client')).toBe(false)
+    expect(limiter.check('client')).toBe(false)
   })
 
-  it('blocks requests over the limit', () => {
-    const key = 'test-client-2'
-    // Make 100 requests (the limit)
-    for (let i = 0; i < 100; i++) {
-      isRateLimited(key)
-    }
-    // 101st request should be blocked
-    expect(isRateLimited(key)).toBe(true)
+  it('blocks the request after the limit is reached', () => {
+    const limiter = createRateLimiter(60_000, 3)
+    for (let i = 0; i < 3; i++) expect(limiter.check('client')).toBe(false)
+    expect(limiter.check('client')).toBe(true)
   })
 
-  it('tracks remaining requests', () => {
-    const key = 'test-client-3'
-    const remaining = getRateLimitRemaining(key)
-    expect(remaining).toBeLessThanOrEqual(100)
+  it('tracks remaining requests accurately', () => {
+    const limiter = createRateLimiter(60_000, 3)
+    expect(limiter.remaining('client')).toBe(3)
+    limiter.check('client')
+    limiter.check('client')
+    expect(limiter.remaining('client')).toBe(1)
+  })
+
+  it('keeps buckets independent', () => {
+    const limiter = createRateLimiter(60_000, 1)
+    expect(limiter.check('a')).toBe(false)
+    expect(limiter.check('b')).toBe(false)
+    expect(limiter.check('a')).toBe(true)
+  })
+
+  it('expires hits outside the window', async () => {
+    const limiter = createRateLimiter(15, 1)
+    expect(limiter.check('client')).toBe(false)
+    expect(limiter.check('client')).toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(limiter.check('client')).toBe(false)
   })
 })

@@ -439,14 +439,10 @@ function DictationSession({
     [player, preset]
   )
 
-  // Fresh item: only side effects (audio + focus) run here. The per-item
-  // answer state (typed/attempts/hint/result) resets via the keyed child
-  // <AnimatePresence>/<motion.div key=...> below, which remounts on each item —
-  // syncing derived state with setState inside an effect causes cascading
-  // renders.
+  // Fresh item: only side effects (audio + focus) run here. Per-item answer
+  // state resets via the keyed child below, which remounts on each item —
+  // setting it here caused a cascading render (and a double announcement).
   useEffect(() => {
-    setResult(null)
-    setReplays(0)
     let playId = 0
     if (audioReady) {
       playId = window.setTimeout(() => {

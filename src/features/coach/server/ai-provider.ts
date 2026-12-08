@@ -8,7 +8,7 @@
 
 import { db } from '@/lib/db'
 import { appStat } from '@/db/schema'
-import { inArray, eq } from 'drizzle-orm'
+import { inArray } from 'drizzle-orm'
 
 export type AiProviderType = 'auto' | 'ollama' | 'openrouter' | 'gemini'
 
@@ -117,8 +117,16 @@ export async function getAiConfig(): Promise<{
     env.GEMINI_MODEL ||
     DEFAULT_MODELS.gemini
 
-  const ollamaBaseUrl =
-    (statsMap.get('ollamaBaseUrl') || env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434').replace(/\/$/, '')
+  // Defence in depth: the settings endpoint validates this, but an old DB row
+  // or an env var could still hold an arbitrary URL. Never fetch one.
+  const rawOllamaBaseUrl = statsMap.get('ollamaBaseUrl') || env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434'
+  let ollamaBaseUrl = 'http://127.0.0.1:11434'
+  try {
+    const { isLanAiAllowed, safeLocalBaseUrl } = await import('@/server/url-guard')
+    ollamaBaseUrl = safeLocalBaseUrl(rawOllamaBaseUrl, isLanAiAllowed())
+  } catch {
+    // Keep the loopback default rather than honouring an unsafe URL.
+  }
   const ollamaModel =
     statsMap.get('ollamaModel') || env.OLLAMA_MODEL || DEFAULT_MODELS.ollama
 
@@ -209,7 +217,7 @@ async function openRouterChat(
     throw new Error('OpenRouter API key is not configured. Please add your key in Settings.')
   }
 
-  const body: any = {
+  const body: Record<string, unknown> = {
     model: config.model,
     messages,
     temperature: opts.temperature ?? 0.7,
@@ -236,8 +244,8 @@ async function openRouterChat(
     try {
       const errJson = JSON.parse(errText)
       throw new Error(`OpenRouter error (${res.status}): ${errJson.error?.message || errText}`)
-    } catch (e: any) {
-      if (e.message.startsWith('OpenRouter error')) throw e
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith('OpenRouter error')) throw e
       throw new Error(`OpenRouter HTTP ${res.status}: ${errText || res.statusText}`)
     }
   }
@@ -271,21 +279,20 @@ async function geminiChat(
     contents.push({ role: 'user', parts: [{ text: 'Hello' }] })
   }
 
-  const body: any = {
+  const generationConfig: Record<string, unknown> = {
+    temperature: opts.temperature ?? 0.7,
+  }
+  if (opts.format === 'json') generationConfig.responseMimeType = 'application/json'
+
+  const body: Record<string, unknown> = {
     contents,
-    generationConfig: {
-      temperature: opts.temperature ?? 0.7,
-    },
+    generationConfig,
   }
 
   if (systemMsg) {
     body.systemInstruction = {
       parts: [{ text: systemMsg.content }],
     }
-  }
-
-  if (opts.format === 'json') {
-    body.generationConfig.responseMimeType = 'application/json'
   }
 
   const url = `${config.baseUrl}/models/${config.model}:generateContent?key=${config.apiKey}`
@@ -301,8 +308,8 @@ async function geminiChat(
     try {
       const errJson = JSON.parse(errText)
       throw new Error(`Gemini error (${res.status}): ${errJson.error?.message || errText}`)
-    } catch (e: any) {
-      if (e.message.startsWith('Gemini error')) throw e
+    } catch (e) {
+      if (e instanceof Error && e.message.startsWith('Gemini error')) throw e
       throw new Error(`Gemini HTTP ${res.status}: ${errText || res.statusText}`)
     }
   }
@@ -317,7 +324,7 @@ async function ollamaChatInternal(
   config: AiResolvedConfig,
   opts: AiChatOptions
 ): Promise<string> {
-  const body: any = {
+  const body: Record<string, unknown> = {
     model: config.model,
     messages,
     stream: false,
@@ -398,7 +405,7 @@ export async function aiEmbed(
       })
       if (res.ok) {
         const d = await res.json()
-        if (d.data?.length) return d.data.map((x: any) => x.embedding)
+        if (d.data?.length) return d.data.map((x: { embedding: number[] }) => x.embedding)
       }
     } catch {
       // Fallback
@@ -465,13 +472,13 @@ export async function checkAiStatus(): Promise<AiStatus> {
         models: POPULAR_MODELS.openrouter.map((m) => m.id),
         error: `OpenRouter authorization failed (HTTP ${res.status})`,
       }
-    } catch (e: any) {
+    } catch (e) {
       return {
         available: false,
         provider: 'openrouter',
         model: config.model,
         models: POPULAR_MODELS.openrouter.map((m) => m.id),
-        error: e.message || 'Cannot reach OpenRouter',
+        error: e instanceof Error && e.message ? e.message : 'Cannot reach OpenRouter',
       }
     }
   }
@@ -493,7 +500,7 @@ export async function checkAiStatus(): Promise<AiStatus> {
       if (res.ok) {
         const data = await res.json()
         const geminiModels = (data.models || [])
-          .map((m: any) => m.name.replace(/^models\//, ''))
+          .map((m: { name: string }) => m.name.replace(/^models\//, ''))
           .filter((name: string) => name.startsWith('gemini'))
         return {
           available: true,
@@ -509,13 +516,13 @@ export async function checkAiStatus(): Promise<AiStatus> {
         models: POPULAR_MODELS.gemini.map((m) => m.id),
         error: `Gemini API key verification failed (HTTP ${res.status})`,
       }
-    } catch (e: any) {
+    } catch (e) {
       return {
         available: false,
         provider: 'gemini',
         model: config.model,
         models: POPULAR_MODELS.gemini.map((m) => m.id),
-        error: e.message || 'Cannot reach Google Gemini',
+        error: e instanceof Error && e.message ? e.message : 'Cannot reach Google Gemini',
       }
     }
   }
@@ -536,20 +543,20 @@ export async function checkAiStatus(): Promise<AiStatus> {
       }
     }
     const data = await res.json()
-    const models = (data.models || []).map((m: any) => m.name as string)
+    const models = (data.models || []).map((m: { name: string }) => m.name)
     return {
       available: true,
       provider: 'ollama',
       model: config.model,
       models,
     }
-  } catch (e: any) {
+  } catch (e) {
     return {
       available: false,
       provider: 'ollama',
       model: config.model,
       models: [],
-      error: e?.message || 'Ollama is not running locally',
+      error: e instanceof Error && e.message ? e.message : 'Ollama is not running locally',
     }
   }
 }
@@ -574,7 +581,7 @@ export async function testAiConnection(params: {
       })
       if (!testRes.ok) {
         const text = await testRes.text().catch(() => '')
-        return { ok: false, message: `Invalid OpenRouter API key (HTTP ${testRes.status}): ${text}` }
+        return { ok: false, message: `Invalid OpenRouter API key (HTTP ${testRes.status}): ${text.slice(0, 200)}` }
       }
       const data = await testRes.json()
       const label = data.data?.label || 'OpenRouter Key'
@@ -591,13 +598,14 @@ export async function testAiConnection(params: {
       )
       if (!testRes.ok) {
         const text = await testRes.text().catch(() => '')
-        return { ok: false, message: `Invalid Gemini API key (HTTP ${testRes.status}): ${text}` }
+        return { ok: false, message: `Invalid Gemini API key (HTTP ${testRes.status}): ${text.slice(0, 200)}` }
       }
       return { ok: true, message: 'Connected to Google Gemini successfully!', model }
     }
 
     if (params.provider === 'ollama') {
-      const base = (params.baseUrl || 'http://127.0.0.1:11434').replace(/\/$/, '')
+      const { isLanAiAllowed, safeLocalBaseUrl } = await import('@/server/url-guard')
+      const base = safeLocalBaseUrl(params.baseUrl || 'http://127.0.0.1:11434', isLanAiAllowed())
       const testRes = await fetch(`${base}/api/tags`, {
         signal: AbortSignal.timeout(5000),
       })
@@ -605,7 +613,7 @@ export async function testAiConnection(params: {
         return { ok: false, message: `Ollama returned HTTP ${testRes.status}` }
       }
       const data = await testRes.json()
-      const models = (data.models || []).map((m: any) => m.name)
+      const models = (data.models || []).map((m: { name: string }) => m.name)
       return {
         ok: true,
         message: `Connected to local Ollama! (${models.length} model(s) available)`,
@@ -614,7 +622,7 @@ export async function testAiConnection(params: {
     }
 
     return { ok: false, message: 'Unknown AI provider' }
-  } catch (e: any) {
-    return { ok: false, message: `Connection failed: ${e.message || 'Network error'}` }
+  } catch (e) {
+    return { ok: false, message: `Connection failed: ${e instanceof Error && e.message ? e.message : 'Network error'}` }
   }
 }

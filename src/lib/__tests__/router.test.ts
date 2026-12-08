@@ -23,6 +23,12 @@ describe('library hash routing', () => {
     expect(routeToHash(route)).toBe('#/library/abc123')
   })
 
+  it('does not throw on a malformed percent escape in a deck link', () => {
+    const route = parseHash('#/library/%E0%A4%A')
+    expect(route.view).toBe('library-deck')
+    expect(route.deckId).toBe('%E0%A4%A')
+  })
+
   it('defaults unknown hashes to today', () => {
     expect(parseHash('').view).toBe('today')
     expect(parseHash('#/nope').view).toBe('today')

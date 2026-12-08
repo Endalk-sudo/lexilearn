@@ -13,6 +13,7 @@ import { CategoryBadgeList } from '@/features/library/components/category-badge'
 import { useAppStore } from '@/lib/store'
 import { cn } from '@/lib/utils'
 import { revealBlock, transition, useMotionSafe } from '@/lib/motion'
+import { useSpeakingTimer } from '@/hooks/use-speaking-timer'
 
 
 
@@ -90,7 +91,7 @@ export function WordCard({
   const [hint, setHint] = useState(false)
   const [localRevealedWordId, setLocalRevealedWordId] = useState<string | null>(null)
   const revealed = showDefinition || localRevealedWordId === word.id
-  const [speaking, setSpeaking] = useState(false)
+  const { speaking, markSpeaking } = useSpeakingTimer()
   const getSnapshot = useCallback(() => isWordBookmarked(word.word), [word.word])
   const bookmarked = useSyncExternalStore(subscribeBookmarks, getSnapshot, () => false)
   const { v, t } = useMotionSafe()
@@ -102,17 +103,15 @@ export function WordCard({
     if (lastSpokenIdRef.current === word.id) return
     lastSpokenIdRef.current = word.id
     const id = window.setTimeout(() => {
-      setSpeaking(true)
-      setTimeout(() => setSpeaking(false), 1400)
+      markSpeaking()
       speak(word.word, { voice: ttsVoice, rate: ttsRate })
     }, 200)
     return () => window.clearTimeout(id)
-  }, [autoSpeak, hideWord, word.id, word.word, ttsVoice, ttsRate])
+  }, [autoSpeak, hideWord, word.id, word.word, ttsVoice, ttsRate, markSpeaking])
 
   const hear = () => {
     playSound('tap')
-    setSpeaking(true)
-    setTimeout(() => setSpeaking(false), 1400)
+    markSpeaking()
     if (!speak(word.word, { voice: ttsVoice, rate: ttsRate })) {
       toast.error('Pronunciation is unavailable in this browser.')
     }

@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
+import { inArray } from 'drizzle-orm'
 import { resolveDbPath } from '../src/db/env'
 import * as schema from '../src/db/schema'
 import { createId } from '../src/db/id'
@@ -41,11 +42,24 @@ const LEVEL_BLURB: Record<Level, string> = {
 const csvPath = (level: Level) =>
   path.resolve(process.cwd(), `docs/${level}_Vocabulary.csv`)
 
+const FORCE = process.argv.includes('--force') || process.env.LEXILEARN_SEED_FORCE === '1'
+
 async function main() {
   console.log(`🌱 Seeding LexiLearn database with ${ROOT_DECK_NAME}...`)
 
-  // 1. Wipe all existing data and progress completely
-  console.log('  🧹 Cleaning all tables and progress...')
+  // Seeding replaces the vocabulary deck, so it must never silently wipe a
+  // learner's history. An existing database requires an explicit --force.
+  const existingDeck = await db.select({ id: deck.id }).from(deck).limit(1)
+  if (existingDeck.length && !FORCE) {
+    console.log('\n⚠️  This database already contains decks and study progress.')
+    console.log('    Seeding would delete review history, SRS cards and mentor data.')
+    console.log('    Re-run with:  pnpm db:seed -- --force')
+    console.log('    (or set LEXILEARN_SEED_FORCE=1)\n')
+    return
+  }
+
+  // 1. Wipe existing learning data (settings and stored API keys are kept).
+  console.log('  🧹 Cleaning tables and progress...')
   const allMentorTables = [
     pronunciationAttempt, naturalnessAttempt, mentorWeeklyReport,
     mentorSkillMastery, mentorErrorCard, mentorFeedback, mentorAttempt,
@@ -60,7 +74,13 @@ async function main() {
   await db.delete(category)
   await db.delete(word)
   await db.delete(deck)
-  await db.delete(appStat)
+  // Same rule as the in-app "reset progress": counters go, settings stay.
+  const progressKeys = [
+    'streak', 'longestStreak', 'lastSessionDate', 'totalXp',
+    'totalReviews', 'totalCorrect', 'achievements',
+    'streakShieldUsedDate', 'challengeClaimedDate',
+  ]
+  await db.delete(appStat).where(inArray(appStat.key, progressKeys))
 
   // 2. Read the CEFR-level CSVs from docs/
   for (const level of LEVELS) {
@@ -161,8 +181,8 @@ async function main() {
           w.cefr?.trim().toUpperCase() ?? null,
           defs,
           exs,
-          // The curated decks ship synonyms in a `Contextual_Meaning` column,
-          // which the parser maps onto `synonyms`.
+          // `synonyms` / `antonyms` come straight from the CSV columns; the
+          // parser also accepts the legacy `Contextual_Meaning` alias.
           splitList(w.synonyms),
           splitList(w.antonyms),
           w.amharic ?? null,
@@ -211,6 +231,12 @@ async function main() {
 }
 
 main()
+  .then(() => sqlite.close())
+  .catch((e) => {
+    console.error('SEED FAILED:', e)
+    try { sqlite.close() } catch {}
+    process.exit(1)
+  })
   .catch((e) => {
     console.error('Seed error:', e)
     process.exit(1)
