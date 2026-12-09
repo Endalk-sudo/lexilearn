@@ -1,6 +1,6 @@
 # LexiLearn — Product Requirements Document
 
-**Version:** 0.4.1
+**Version:** 0.4.2
 **Status:** In Development
 **Last Updated:** 2026-10-03
 
@@ -110,7 +110,7 @@ LexiLearn is a **local-first, offline-capable English vocabulary learning web ap
 | F-501 | TTS rate adjustment (0.5× – 2.0×) | P0 |
 | F-502 | Daily goal adjustment | P0 |
 | F-503 | Theme selection (Light / Dark / System) | P0 |
-| F-504 | Reset all progress (SRS cards, logs, XP, streaks, settings, AI Mentor history; preserves word decks and the mentor knowledge index) | P1 |
+| F-504 | Reset all learning progress (SRS cards, logs, XP, streaks, AI Mentor history); preserves word decks, settings/API keys, and the mentor knowledge index | P1 |
 | F-505 | TTS diagnostics panel | P2 |
 
 ### 3.8 AI Mentor (local, optional)
@@ -382,6 +382,7 @@ shipped seed leaves those two empty.
 
 | Version | Date | Changes |
 |---------|------|---------|
+| 0.4.2 | 2026-12-09 | Correctness pass: SRS interval/ease caps (no Date overflow), atomic review writes with an offline replay queue, Learn grade mapping (Good/Hard, not Easy), category import in seed + idempotent backfill, validate-before-wipe transactional seeding, fresh-clone DB directory, practice-words fallback for dictation/deck drills, Review completion/undo guards, focused-control shortcut handling, typed-word TTS preferences, dictation accuracy/level-up/summary honesty, dictionary Starred browsing and offline search state, curated-deck read-only UI, deck delete + word rename, coach branch selection and retry states, weekly report refresh, prompt/error hardening, CI unit-test job and Node 22 alignment |
 | 0.4.1 | 2026-12-08 | Security & reliability pass: loopback-only default bind; CSRF host allowlist (DNS-rebinding defence); all mutating/provider actions moved to POST; fixed-bucket sliding-window limiter; SSRF guard for Ollama URLs; size caps on model output and metadata; reset/seed preserve settings and API keys; seed requires `--force`; real DB verification with exit codes; bookmark key moved to `B` (no more mute collision); typing-safe `Alt+H/Alt+R` in Mentor; focus trap and view-change focus/announcement; bounded deck DOM; router handles malformed hashes; shared nav poller; docs aligned with 3,000-word data and cloud opt-in |
 | 0.4.0 | 2026-10-03 | Comprehensive Tactile Neumorphism (Soft UI) overhaul across all views, controls, and dialogs; dual-lighting shadow engine (`.surface`, `.surface-inset`, `.input-neu`); SSR hydration mismatch resilience (Dark Reader attribute shielding & synchronized audio state); Words-only scope: Quiz feature removed end to end (UI, API, stats, docs) and Dictation reduced to single-word drills; keyboard-guard unification across every view; honest error/empty states instead of infinite skeletons; deck-scoped resume; reduced-motion honoured in grade exits; 76 unit tests green |
 | 0.3.0 | 2026-09-23 | UI redesign ("Quiet focus" system), conversation-style Mentor with memory/map panels, Coach Lab, dictation, typing sounds, offline service worker + honest offline banner, Prisma → Drizzle migration, review hardening pass (SRS/XP consistency, WCAG 2.2 AA fixes, local day keys, dep + CI cleanup) |

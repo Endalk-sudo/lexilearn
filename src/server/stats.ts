@@ -8,7 +8,7 @@
 import { db } from '@/lib/db'
 import { deck, word, srsCard, reviewLog, appStat } from '@/db/schema'
 import { eq, gte, lt, lte, and, inArray, notExists, desc, sql } from 'drizzle-orm'
-import { dayKey, startOfDay, addDays } from '@/lib/date'
+import { dayKey, startOfDay, addDays, daysBetween } from '@/lib/date'
 import { GRADE_XP, getLevel } from '@/lib/srs'
 
 // ---------- App-stat key/value store ----------
@@ -30,6 +30,67 @@ export async function getStats(keys: string[]): Promise<Map<string, string>> {
 
 export async function setStat(key: string, value: string): Promise<void> {
   await db.insert(appStat).values({ key, value }).onConflictDoUpdate({ target: appStat.key, set: { value } })
+}
+
+export type SqliteTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+function txGet(tx: SqliteTx, key: string, fallback = ''): string {
+  return tx.select().from(appStat).where(eq(appStat.key, key)).get()?.value ?? fallback
+}
+
+function txSet(tx: SqliteTx, key: string, value: string): void {
+  tx.insert(appStat).values({ key, value })
+    .onConflictDoUpdate({ target: appStat.key, set: { value } }).run()
+}
+
+/**
+ * Extend the daily streak for a session today. Used by both reviews and the
+ * Mentor path so `streak`, `lastSessionDate` and `longestStreak` cannot drift.
+ */
+export function touchStreakTx(tx: SqliteTx): number {
+  const today = dayKey(new Date())
+  const lastSession = txGet(tx, 'lastSessionDate')
+  let streak = parseInt(txGet(tx, 'streak', '0'), 10) || 0
+  let longest = parseInt(txGet(tx, 'longestStreak', '0'), 10) || 0
+
+  if (lastSession !== today) {
+    if (lastSession) {
+      const diff = daysBetween(new Date(lastSession + 'T00:00:00'), new Date(today + 'T00:00:00'))
+      if (diff === 1) streak += 1
+      else if (diff > 1) streak = 1
+    } else {
+      streak = 1
+    }
+    txSet(tx, 'lastSessionDate', today)
+    txSet(tx, 'streak', String(streak))
+  }
+  if (streak > longest) {
+    longest = streak
+    txSet(tx, 'longestStreak', String(longest))
+  }
+  return streak
+}
+
+/**
+ * Add XP to the lifetime total and the per-day counter. Reviews, Mentor
+ * sessions and challenge claims all go through here, so Today's XP matches
+ * the change the user just saw.
+ */
+export function addXpTx(tx: SqliteTx, amount: number): void {
+  const today = dayKey(new Date())
+  const xpDay = txGet(tx, 'xpDayKey')
+  const todaySoFar = xpDay === today ? (parseInt(txGet(tx, 'xpToday', '0'), 10) || 0) : 0
+  txSet(tx, 'xpDayKey', today)
+  txSet(tx, 'xpToday', String(todaySoFar + amount))
+  txSet(tx, 'totalXp', String((parseInt(txGet(tx, 'totalXp', '0'), 10) || 0) + amount))
+}
+
+/** Record a graded review: streak, XP and the review counters in one place. */
+export function recordReviewStatsTx(tx: SqliteTx, grade: number): void {
+  touchStreakTx(tx)
+  addXpTx(tx, (GRADE_XP as Record<number, number>)[grade] ?? 0)
+  txSet(tx, 'totalReviews', String((parseInt(txGet(tx, 'totalReviews', '0'), 10) || 0) + 1))
+  txSet(tx, 'totalCorrect', String((parseInt(txGet(tx, 'totalCorrect', '0'), 10) || 0) + (grade >= 3 ? 1 : 0)))
 }
 
 /** Drizzle equivalent of Prisma's `where: { srsCard: null }` (words without an SRS card). */
@@ -99,6 +160,7 @@ export async function getDashboardStats() {
   const stats = await getStats([
     'streak', 'longestStreak', 'totalXp', 'totalReviews', 'totalCorrect',
     'lastSessionDate', 'streakShieldUsedDate', 'challengeClaimedDate', 'dailyGoal',
+    'xpDayKey', 'xpToday',
   ])
   const num = (key: string, fallback = 0) => parseInt(stats.get(key) ?? '', 10) || fallback
   const streak = num('streak')
@@ -109,10 +171,17 @@ export async function getDashboardStats() {
   const lastSessionDate = stats.get('lastSessionDate') ?? ''
   const streakShieldUsedDate = stats.get('streakShieldUsedDate') ?? ''
   const challengeClaimedDate = stats.get('challengeClaimedDate') ?? ''
-  // XP and correct-counts come from the review log alone: every attempt
-  // (dictation/learn/review) is logged per question, so never double-count.
+  // Correct answers still come from the review log; XP comes from the shared
+  // per-day counter so Mentor and challenge awards are included too.
   const todayCorrect = todayLogs.filter((l) => l.isCorrect).length
-  const xpToday = todayLogs.reduce((sum, l) => sum + ((GRADE_XP as Record<number, number>)[l.grade] ?? 0), 0)
+  const xpDayKey = stats.get('xpDayKey') ?? ''
+  const xpToday = xpDayKey
+    ? (xpDayKey === dayKey(startOfToday) ? num('xpToday') : 0)
+    // Legacy row before the counter existed: fall back to today's log XP.
+    : todayLogs.reduce((sum, l) => sum + ((GRADE_XP as Record<number, number>)[l.grade] ?? 0), 0)
+  // "Words today" means distinct words, not attempts: re-reviewing one word
+  // should not complete a 10-word goal.
+  const learnedToday = new Set(todayLogs.map((l) => l.wordId)).size
   const dailyGoal = num('dailyGoal', 20)
   const accuracy = totalReviews > 0 ? Math.round((totalCorrect / totalReviews) * 100) : 0
 
@@ -138,23 +207,28 @@ export async function getDashboardStats() {
     const last = new Date(lastSessionDate + 'T00:00:00')
     const nowDay = new Date()
     nowDay.setHours(0, 0, 0, 0)
-    streakGap = Math.max(0, Math.round((nowDay.getTime() - last.getTime()) / 86_400_000))
+    streakGap = Math.max(0, daysBetween(last, nowDay))
   }
   if (streakShieldUsedDate) {
     const used = new Date(streakShieldUsedDate + 'T00:00:00')
     const todayDate = new Date()
     todayDate.setHours(0, 0, 0, 0)
-    streakShieldCooldownDays = Math.max(0, 7 - Math.round((todayDate.getTime() - used.getTime()) / 86_400_000))
+    streakShieldCooldownDays = Math.max(0, 7 - daysBetween(used, todayDate))
   }
 
+  // A streak that has been dead for more than one missed day must not display
+  // as current. The stored value is still needed for the one-day shield.
+  const effectiveStreak = streakGap > 1 ? 0 : streak
   return {
     dueCount,
     newCount: newCardsCount,
-    learnedToday: todayLogs.length,
-    streak,
+    learnedToday,
+    streak: effectiveStreak,
+    storedStreak: streak,
     longestStreak,
     lastSessionDate,
-    streakShieldAvailable: !!lastSessionDate && streak > 0 && streakGap > 1 && streakShieldCooldownDays === 0,
+    // A shield forgives exactly one missed day, not an abandoned month.
+    streakShieldAvailable: !!lastSessionDate && streak > 0 && streakGap === 2 && streakShieldCooldownDays === 0,
     streakGap,
     streakShieldCooldownDays,
     todayCorrect,
@@ -211,14 +285,19 @@ export async function getAnalytics() {
       .from(reviewLog).where(gte(reviewLog.reviewedAt, weekStart)),
   ])
 
-  const aStats = await getStats(['totalReviews', 'totalCorrect', 'totalXp', 'streak', 'longestStreak'])
+  const aStats = await getStats(['totalReviews', 'totalCorrect', 'totalXp', 'streak', 'longestStreak', 'lastSessionDate'])
   const aNum = (key: string) => parseInt(aStats.get(key) ?? '', 10) || 0
   const totalReviews = aNum('totalReviews')
   const totalCorrect = aNum('totalCorrect')
   const accuracy = totalReviews > 0 ? Math.round((totalCorrect / totalReviews) * 100) : 0
   const totalXp = aNum('totalXp')
-  const streak = aNum('streak')
+  const storedStreak = aNum('streak')
   const longestStreak = aNum('longestStreak')
+  const lastSessionDate = aStats.get('lastSessionDate') ?? ''
+  const streakGap = lastSessionDate
+    ? daysBetween(new Date(lastSessionDate + 'T00:00:00'), new Date())
+    : 0
+  const streak = streakGap > 1 ? 0 : storedStreak
 
   const statusCount = (s: string) => statusRows.find((r) => r.status === s)?.total ?? 0
   const mastered = statusCount('mastered')
@@ -245,7 +324,7 @@ export async function getAnalytics() {
       new: total - cards,
       accuracy: logs && logs.total > 0 ? Math.round((logs.correct / logs.total) * 100) : 0,
     }
-  })
+  }).filter((d) => d.total > 0 || d.new > 0 || d.mastered > 0 || d.learning > 0 || d.reviewing > 0 || (logsByDeck.get(d.id)?.total ?? 0) > 0)
 
   const weekBuckets = new Map<string, { count: number; correct: number }>()
   for (let i = 6; i >= 0; i--) weekBuckets.set(dayKey(addDays(today, -i)), { count: 0, correct: 0 })

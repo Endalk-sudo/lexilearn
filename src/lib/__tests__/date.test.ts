@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { dayKey, startOfDay, addDays } from '@/lib/date'
+import { dayKey, startOfDay, addDays, daysBetween } from '@/lib/date'
 
 describe('dayKey', () => {
   it('formats a date as YYYY-MM-DD', () => {
@@ -44,5 +44,20 @@ describe('addDays', () => {
   it('handles year boundaries', () => {
     const result = addDays(new Date('2024-12-31'), 1)
     expect(dayKey(result)).toBe('2025-01-01')
+  })
+})
+
+describe('daysBetween', () => {
+  it('counts calendar days, not milliseconds', () => {
+    expect(daysBetween(new Date('2024-01-15T23:30:00'), new Date('2024-01-16T00:30:00'))).toBe(1)
+    expect(daysBetween(new Date('2024-01-15'), new Date('2024-01-15'))).toBe(0)
+    expect(daysBetween(new Date('2024-01-16'), new Date('2024-01-15'))).toBe(-1)
+  })
+
+  it('is stable across a DST transition', () => {
+    // US spring-forward: local midnights are 23 hours apart.
+    expect(daysBetween(new Date('2024-03-09T00:00:00'), new Date('2024-03-10T00:00:00'))).toBe(1)
+    // US fall-back: local midnights are 25 hours apart.
+    expect(daysBetween(new Date('2024-11-02T00:00:00'), new Date('2024-11-03T00:00:00'))).toBe(1)
   })
 })

@@ -5,13 +5,14 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { deck, category, wordCategory, word, srsCard, reviewLog, appStat, errorLog, practiceMaterial, mentorProject, mentorBranch, mentorNode, mentorAttempt, mentorErrorCard, mentorProfile, mentorSkillMastery, mentorKnowledge, mentorWeeklyReport, mentorTurn, pronunciationAttempt, naturalnessAttempt, mentorSession } from '@/db/schema'
 import { eq, gte, lte, and, isNull, asc, desc, sql, inArray, exists } from 'drizzle-orm'
-import { calculateSm2, GRADE_XP, type Grade } from '@/lib/srs'
+import { calculateSm2, type Grade } from '@/lib/srs'
 import { clampLimit, decodeCursor, encodeCursor } from '@/lib/paging'
-import { dayKey } from '@/lib/date'
+import { dayKey, daysBetween } from '@/lib/date'
+import { dailyChallengeKey, DAILY_CHALLENGE_TITLES, type DailyChallengeKey } from '@/features/today/lib/gamification'
 import { createId } from '@/db/id'
 import { z } from 'zod'
 import type { WordDTO, SrsCardDTO, CategoryDTO } from '@/lib/api'
-import { getStats, setStat, wordHasNoSrsCard, getDashboardStats, getAnalytics } from '@/server/stats'
+import { getStats, setStat, wordHasNoSrsCard, getDashboardStats, getAnalytics, addXpTx, recordReviewStatsTx, type SqliteTx } from '@/server/stats'
 import { assertSameOrigin } from '@/server/csrf'
 import { createRateLimiter, isRateLimited } from '@/server/rate-limit'
 import { isLanAiAllowed, safeLocalBaseUrl } from '@/server/url-guard'
@@ -62,9 +63,14 @@ async function getDeckAndDescendantIds(targetDeckId: string): Promise<string[]> 
     }
   }
   const result: string[] = []
+  const visited = new Set<string>()
   const queue = [targetDeckId]
   while (queue.length > 0) {
     const curr = queue.shift()!
+    // A corrupted parentId cycle (only reachable by editing the DB directly)
+    // would otherwise loop forever and hang the request.
+    if (visited.has(curr)) continue
+    visited.add(curr)
     result.push(curr)
     const children = childMap.get(curr)
     if (children) queue.push(...children)
@@ -101,104 +107,53 @@ function toSrsDto(c: typeof srsCard.$inferSelect): SrsCardDTO {
     easeFactor: c.easeFactor,
     interval: c.interval,
     repetitions: c.repetitions,
-    nextReview: c.nextReview,
-    lastReviewed: c.lastReviewed,
+    nextReview: c.nextReview.toISOString(),
+    lastReviewed: c.lastReviewed ? c.lastReviewed.toISOString() : null,
     status: c.status,
     totalReviews: c.totalReviews,
     correctReviews: c.correctReviews,
   }
 }
 
-function updateStreakAndXp(grade: Grade) {
-  const today = dayKey(new Date())
-  // Read-modify-write on AppStat, done synchronously inside one transaction.
-  // better-sqlite3 is synchronous, so an `await` between the read and the write
-  // yielded to the microtask queue and let two concurrent reviews read the same
-  // totalXp — one increment then vanished. No awaits inside the callback, so
-  // the whole read-modify-write commits atomically.
-  db.transaction((tx) => {
-    const get = (key: string, fallback = '') =>
-      tx.select().from(appStat).where(eq(appStat.key, key)).get()?.value ?? fallback
-    const set = (key: string, value: string) => {
-      tx.insert(appStat).values({ key, value })
-        .onConflictDoUpdate({ target: appStat.key, set: { value } }).run()
-    }
+/**
+ * Card read, card upsert, review log and gamification counters in ONE
+ * transaction. Previously the reads awaited before the writes, so two
+ * concurrent grades could both read the old card and double-log the review
+ * (and double-award XP) while one card update overwrote the other.
+ * Returns false when the word does not exist.
+ */
+function submitReview(wordId: string, grade: Grade, mode: string = 'review'): boolean {
+  return db.transaction((tx) => {
+    const wordRow = tx.select().from(word).where(eq(word.id, wordId)).get()
+    if (!wordRow) return false
+    const existing = tx.select().from(srsCard).where(eq(srsCard.wordId, wordId)).get()
 
-    const lastSession = get('lastSessionDate', '')
-    let streak = parseInt(get('streak', '0'), 10) || 0
-    let longest = parseInt(get('longestStreak', '0'), 10) || 0
+    const baseCard = existing
+      ? {
+          easeFactor: existing.easeFactor,
+          interval: existing.interval,
+          repetitions: existing.repetitions,
+          lastReviewed: existing.lastReviewed,
+          totalReviews: existing.totalReviews,
+          correctReviews: existing.correctReviews,
+          status: existing.status,
+          nextReview: existing.nextReview,
+        }
+      : {
+          easeFactor: 2.5,
+          interval: 0,
+          repetitions: 0,
+          lastReviewed: null,
+          totalReviews: 0,
+          correctReviews: 0,
+          status: 'new' as const,
+          nextReview: new Date(),
+        }
 
-    if (lastSession !== today) {
-      if (lastSession) {
-        const last = new Date(lastSession + 'T00:00:00')
-        const now = new Date(today + 'T00:00:00')
-        const diff = Math.round((now.getTime() - last.getTime()) / 86_400_000)
-        if (diff === 1) streak += 1
-        else if (diff > 1) streak = 1
-      } else {
-        streak = 1
-      }
-      set('lastSessionDate', today)
-      set('streak', String(streak))
-      if (streak > longest) {
-        longest = streak
-        set('longestStreak', String(longest))
-      }
-    }
+    const updated = calculateSm2(baseCard, grade)
 
-    // Single source of truth for XP: the same GRADE_XP table every view displays (W1).
-    set('totalXp', String((parseInt(get('totalXp', '0'), 10) || 0) + GRADE_XP[grade]))
-    set('totalReviews', String((parseInt(get('totalReviews', '0'), 10) || 0) + 1))
-    set('totalCorrect', String((parseInt(get('totalCorrect', '0'), 10) || 0) + (grade >= 3 ? 1 : 0)))
-  })
-}
-
-async function submitReview(wordId: string, grade: Grade, mode: string = 'review') {
-  // The two reads are independent — the old quiz path used to pay both per question.
-  // serial round trips.
-  const [existing, wordRow] = await Promise.all([
-    db.select().from(srsCard).where(eq(srsCard.wordId, wordId)).get(),
-    db.select().from(word).where(eq(word.id, wordId)).get(),
-  ])
-  if (!wordRow) return
-
-  const baseCard = existing
-    ? {
-        easeFactor: existing.easeFactor,
-        interval: existing.interval,
-        repetitions: existing.repetitions,
-        lastReviewed: existing.lastReviewed,
-        totalReviews: existing.totalReviews,
-        correctReviews: existing.correctReviews,
-        status: existing.status,
-        nextReview: existing.nextReview,
-      }
-    : {
-        easeFactor: 2.5,
-        interval: 0,
-        repetitions: 0,
-        lastReviewed: null,
-        totalReviews: 0,
-        correctReviews: 0,
-        status: 'new' as const,
-        nextReview: new Date(),
-      }
-
-  const updated = calculateSm2(baseCard, grade)
-
-  await db.insert(srsCard).values({
-    wordId,
-    easeFactor: updated.easeFactor,
-    interval: updated.interval,
-    repetitions: updated.repetitions,
-    lastReviewed: updated.lastReviewed,
-    nextReview: updated.nextReview,
-    status: updated.status,
-    totalReviews: updated.totalReviews,
-    correctReviews: updated.correctReviews,
-  }).onConflictDoUpdate({
-    target: srsCard.wordId,
-    set: {
+    tx.insert(srsCard).values({
+      wordId,
       easeFactor: updated.easeFactor,
       interval: updated.interval,
       repetitions: updated.repetitions,
@@ -207,19 +162,32 @@ async function submitReview(wordId: string, grade: Grade, mode: string = 'review
       status: updated.status,
       totalReviews: updated.totalReviews,
       correctReviews: updated.correctReviews,
-    },
-  })
+    }).onConflictDoUpdate({
+      target: srsCard.wordId,
+      set: {
+        easeFactor: updated.easeFactor,
+        interval: updated.interval,
+        repetitions: updated.repetitions,
+        lastReviewed: updated.lastReviewed,
+        nextReview: updated.nextReview,
+        status: updated.status,
+        totalReviews: updated.totalReviews,
+        correctReviews: updated.correctReviews,
+      },
+    }).run()
 
-  await db.insert(reviewLog).values({
-    wordId,
-    word: wordRow.word,
-    deckId: wordRow.deckId,
-    grade,
-    mode,
-    isCorrect: grade >= 3,
-  })
+    tx.insert(reviewLog).values({
+      wordId,
+      word: wordRow.word,
+      deckId: wordRow.deckId,
+      grade,
+      mode,
+      isCorrect: grade >= 3,
+    }).run()
 
-  updateStreakAndXp(grade)
+    recordReviewStatsTx(tx, grade)
+    return true
+  })
 }
 
 /** Cap on a single bulk import. Without it, `addWords` accepts an arbitrarily
@@ -255,8 +223,6 @@ function extractCategoryNames(w: BulkWord): string[] {
  * — up to 2000 statements inside a 1000-word import's write lock.
  * Matching stays case-insensitive, keyed by lowercase name.
  */
-type SqliteTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
-
 function resolveCategoryIds(tx: SqliteTx, names: string[]): Map<string, string> {
   const byLower = new Map<string, string>()
   const wanted = [...new Set(names.map((n) => n.trim()).filter(Boolean))]
@@ -280,23 +246,31 @@ function resolveCategoryIds(tx: SqliteTx, names: string[]): Map<string, string> 
  *  pipe- or comma-separated lists (the UI label says so), split and cleaned here.
  *  Display casing is preserved; dedupe stays case-insensitive at the call site. */
 function toWordRow(w: BulkWord, deckId: string) {
-  const splitList = (s?: string) =>
-    s ? JSON.stringify(s.split(/[|,]/).map((x) => x.trim()).filter(Boolean)) : null
+  const splitList = (s?: string) => {
+    const value = s?.trim()
+    return value ? JSON.stringify(value.split(/[|,]/).map((x) => x.trim()).filter(Boolean)) : null
+  }
+  const text = (s?: string | null) => {
+    const value = s?.trim()
+    return value ? value : null
+  }
   const cefrNorm = w.cefr?.trim().toUpperCase() || null
+  const pos = text(w.pos)
+  const definition = text(w.definition)
   const cats = extractCategoryNames(w)
   return {
     id: createId(),
     word: w.word.trim(),
-    pos: w.pos ?? null,
-    ipa: w.ipa ?? null,
-    definitions: w.definition ? JSON.stringify([{ pos: w.pos ?? 'n.', text: w.definition }]) : null,
-    examples: w.example ? JSON.stringify([w.example]) : null,
+    pos,
+    ipa: text(w.ipa),
+    definitions: definition ? JSON.stringify([{ pos: pos ?? 'n.', text: definition }]) : null,
+    examples: text(w.example) ? JSON.stringify([text(w.example)]) : null,
     syllables: null,
     cefr: cefrNorm,
     synonyms: splitList(w.synonyms),
     antonyms: splitList(w.antonyms),
     etymology: null,
-    amharic: w.amharic ?? null,
+    amharic: text(w.amharic),
     category: cats[0] ?? null,
     deckId,
   }
@@ -481,11 +455,15 @@ export async function GET(req: NextRequest) {
           }
         }
 
-        const getDescendantWordCount = (dId: string): number => {
+        const getDescendantWordCount = (dId: string, seen: Set<string> = new Set()): number => {
+          // A parentId cycle (rare, but possible after a concurrent move)
+          // must not recurse until the stack overflows.
+          if (seen.has(dId)) return 0
+          seen.add(dId)
           let total = countByDeck.get(dId) ?? 0
           const children = childMap.get(dId)
           if (children) {
-            for (const childId of children) total += getDescendantWordCount(childId)
+            for (const childId of children) total += getDescendantWordCount(childId, seen)
           }
           return total
         }
@@ -522,9 +500,17 @@ export async function GET(req: NextRequest) {
         const searchCondition = searchTerm
           ? sql`(
               instr(lower(${word.word}), ${searchTerm}) > 0
-              or instr(lower(coalesce(${word.definitions}, '')), ${searchTerm}) > 0
-              or instr(lower(coalesce(${word.examples}, '')), ${searchTerm}) > 0
               or instr(lower(coalesce(${word.amharic}, '')), ${searchTerm}) > 0
+              -- Search the JSON *values*, not the serialized keys: the old
+              -- check matched every word when querying "text" or "pos".
+              or exists (
+                select 1 from json_each(coalesce(${word.definitions}, '[]')) as jd
+                where instr(lower(coalesce(json_extract(jd.value, '$.text'), '')), ${searchTerm}) > 0
+              )
+              or exists (
+                select 1 from json_each(coalesce(${word.examples}, '[]')) as je
+                where instr(lower(je.value), ${searchTerm}) > 0
+              )
             )`
           : undefined
         const categoryCondition = categoryId
@@ -589,11 +575,13 @@ export async function GET(req: NextRequest) {
             childMap.set(d.parentId, list)
           }
         }
-        const getSubDeckTotalWords = (dId: string): number => {
+        const getSubDeckTotalWords = (dId: string, seen: Set<string> = new Set()): number => {
+          if (seen.has(dId)) return 0
+          seen.add(dId)
           let total = countMap.get(dId) ?? 0
           const ch = childMap.get(dId)
           if (ch) {
-            for (const c of ch) total += getSubDeckTotalWords(c)
+            for (const c of ch) total += getSubDeckTotalWords(c, seen)
           }
           return total
         }
@@ -701,12 +689,48 @@ export async function GET(req: NextRequest) {
 
       case 'mentorPronunciationHistory': {
         const items = await db.select().from(pronunciationAttempt).orderBy(desc(pronunciationAttempt.createdAt)).limit(20)
-        return NextResponse.json(items.map(x=>({id:x.id,target:x.target,transcript:x.transcript,accuracy:x.accuracy,missingWords:JSON.parse(x.missingWords||'[]'),extraWords:JSON.parse(x.extraWords||'[]'),feedback:JSON.parse(x.feedback||'{}'),createdAt:x.createdAt})))
+        return NextResponse.json(items.map(x=>({id:x.id,target:x.target,transcript:x.transcript,accuracy:x.accuracy,missingWords:safeParse(x.missingWords,[]),extraWords:safeParse(x.extraWords,[]),feedback:safeParse(x.feedback,{}),createdAt:x.createdAt})))
       }
 
       case 'mentorNaturalnessHistory': {
         const items = await db.select().from(naturalnessAttempt).orderBy(desc(naturalnessAttempt.createdAt)).limit(20)
-        return NextResponse.json(items.map(x=>({id:x.id,input:x.input,score:x.score,verdict:x.verdict,native:x.native,alternatives:JSON.parse(x.alternatives||'[]'),explanation:x.explanation,createdAt:x.createdAt})))
+        return NextResponse.json(items.map(x=>({id:x.id,input:x.input,score:x.score,verdict:x.verdict,native:x.native,alternatives:safeParse(x.alternatives,[]),explanation:x.explanation,createdAt:x.createdAt})))
+      }
+
+      case 'practiceWords': {
+        // Practice modes (dictation, endless deck study) must not dead-end
+        // when every card is scheduled for tomorrow. This returns words in
+        // scope regardless of SRS state, shuffled so repeats vary.
+        const deckIds = deckId ? await getDeckAndDescendantIds(deckId) : null
+        const deckCondition = deckIds ? inArray(word.deckId, deckIds) : undefined
+        const categoryCondition = categoryId
+          ? exists(
+              db.select({ d: sql`1` })
+                .from(wordCategory)
+                .where(and(eq(wordCategory.wordId, word.id), eq(wordCategory.categoryId, categoryId)))
+            )
+          : undefined
+        const rows = await db.select().from(word)
+          .where(and(deckCondition, categoryCondition))
+          .orderBy(sql`random()`)
+          .limit(limit)
+        const catMap = await fetchCategoriesForWords(rows.map((w) => w.id))
+        return NextResponse.json(rows.map((w) => parseWord(w, catMap.get(w.id) ?? [])))
+      }
+
+      case 'starred': {
+        // The dictionary's "Starred" filter is a localStorage set of words, not
+        // a DB column, so the client sends it back. Previously the filter ran
+        // over an empty result list unless the user also typed a query, which
+        // made the chip look broken.
+        const raw = url.searchParams.get('words') || ''
+        const words = [...new Set(raw.split(',').map((w) => w.trim().toLowerCase()).filter(Boolean))].slice(0, 300)
+        if (!words.length) return NextResponse.json([])
+        const rows = await db.select().from(word)
+          .where(inArray(sql`lower(${word.word})`, words))
+          .orderBy(asc(word.word))
+        const catMap = await fetchCategoriesForWords(rows.map((w) => w.id))
+        return NextResponse.json(rows.map((w) => parseWord(w, catMap.get(w.id) ?? [])))
       }
 
       case 'search': {
@@ -805,12 +829,13 @@ const AddWordBody = z.object({
   synonyms: z.string().max(2000).optional(),
   antonyms: z.string().max(2000).optional(),
   amharic: z.string().max(500).optional(),
-  categoryIds: z.array(z.string().min(1)).max(20).optional(),
+  categoryIds: z.array(z.string().min(1)).max(50).optional(),
   categories: z.array(z.string().max(100)).max(20).optional(),
 })
 
 const UpdateWordBody = z.object({
   wordId: z.string().min(1),
+  word: z.string().min(1).max(200).optional(),
   pos: z.string().max(50).nullable().optional(),
   ipa: z.string().max(200).nullable().optional(),
   definition: z.string().max(2000).optional(),
@@ -819,7 +844,14 @@ const UpdateWordBody = z.object({
   synonyms: z.string().max(2000).optional(),
   antonyms: z.string().max(2000).optional(),
   amharic: z.string().max(500).nullable().optional(),
-  categoryIds: z.array(z.string().min(1)).max(20).optional(),
+  categoryIds: z.array(z.string().min(1)).max(50).optional(),
+})
+
+const UpdateDeckBody = z.object({
+  deckId: z.string().min(1),
+  name: z.string().min(1).max(200).optional(),
+  description: z.string().max(2000).nullable().optional(),
+  parentId: z.string().nullable().optional(),
 })
 
 const CreateCategoryBody = z.object({
@@ -921,6 +953,15 @@ const MentorBody = z.object({
   context: z.string().max(10_000).optional(),
   title: z.string().max(200).optional(),
   metadata: z.record(z.string(), z.unknown()).optional(),
+}).superRefine((v, ctx) => {
+  // The prompt builders read these with `!`; a missing value used to reach
+  // `undefined.slice()` and return a 500 instead of a 400.
+  if (v.mode === 'writing' && !v.text?.trim()) {
+    ctx.addIssue({ code: 'custom', path: ['text'], message: 'text is required for writing mode' })
+  }
+  if (v.mode === 'explain' && !v.query?.trim()) {
+    ctx.addIssue({ code: 'custom', path: ['query'], message: 'query is required for explain mode' })
+  }
 })
 
 // ============================================================
@@ -950,7 +991,9 @@ export async function POST(req: NextRequest) {
         const parsed = ReviewBody.safeParse(body)
         if (!parsed.success) return NextResponse.json({ error: 'wordId and a valid grade (0, 3, 4 or 5) required' }, { status: 400 })
         const { wordId, grade, mode: reviewMode = 'review' } = parsed.data
-        await submitReview(wordId, grade, reviewMode)
+        if (!submitReview(wordId, grade, reviewMode)) {
+          return NextResponse.json({ error: 'word not found' }, { status: 404 })
+        }
         return NextResponse.json({ ok: true })
       }
 
@@ -982,6 +1025,38 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true })
       }
 
+      case 'updateDeck': {
+        const parsed = UpdateDeckBody.safeParse(body)
+        if (!parsed.success) return NextResponse.json({ error: 'invalid deck payload' }, { status: 400 })
+        const { deckId: id, name, description, parentId } = parsed.data
+        const row = await db.select().from(deck).where(eq(deck.id, id)).get()
+        if (!row) return NextResponse.json({ error: 'deck not found' }, { status: 404 })
+        if (!row.isCustom) return NextResponse.json({ error: 'This bundled deck is read-only.' }, { status: 403 })
+        const patch: Record<string, unknown> = {}
+        if (name !== undefined) {
+          const trimmed = name.trim()
+          if (!trimmed) return NextResponse.json({ error: 'Deck name cannot be empty' }, { status: 400 })
+          patch.name = trimmed
+        }
+        if (description !== undefined) patch.description = description?.trim() || null
+        if (parentId !== undefined) {
+          if (parentId) {
+            if (parentId === id) return NextResponse.json({ error: 'A deck cannot be its own parent' }, { status: 400 })
+            const parent = await db.select({ id: deck.id }).from(deck).where(eq(deck.id, parentId)).get()
+            if (!parent) return NextResponse.json({ error: 'parent deck not found' }, { status: 404 })
+            const descendants = await getDeckAndDescendantIds(id)
+            if (descendants.includes(parentId)) {
+              return NextResponse.json({ error: 'Cannot move a deck under one of its own sub-decks' }, { status: 400 })
+            }
+          }
+          patch.parentId = parentId ?? null
+        }
+        if (Object.keys(patch).length) {
+          await db.update(deck).set(patch).where(eq(deck.id, id))
+        }
+        return NextResponse.json({ ok: true })
+      }
+
       case 'addWords': {
         const parsed = AddWordsBody.safeParse(body)
         if (!parsed.success) {
@@ -993,6 +1068,7 @@ export async function POST(req: NextRequest) {
         }
         const deckRow = await db.select().from(deck).where(eq(deck.id, parsed.data.deckId)).get()
         if (!deckRow) return NextResponse.json({ error: 'deck not found' }, { status: 404 })
+        if (!deckRow.isCustom) return NextResponse.json({ error: 'This bundled deck is read-only.' }, { status: 403 })
 
         const validWords = parsed.data.words.filter((w) => w.word && w.word.trim())
         if (validWords.length === 0) {
@@ -1019,8 +1095,9 @@ export async function POST(req: NextRequest) {
         }
 
         const rows = toInsert.map((w) => ({ row: toWordRow(w, parsed.data.deckId), rawCats: extractCategoryNames(w) }))
-        db.transaction((tx) => {
-          tx.insert(word).values(rows.map((r) => r.row)).run()
+        try {
+          db.transaction((tx) => {
+            tx.insert(word).values(rows.map((r) => r.row)).run()
           // Categories resolved once for the whole import (see
           // resolveCategoryIds) instead of a SELECT per category per word
           // inside the write lock.
@@ -1032,8 +1109,17 @@ export async function POST(req: NextRequest) {
             if (catIds.length) {
               tx.insert(wordCategory).values(catIds.map((cid) => ({ wordId: r.row.id, categoryId: cid }))).run()
             }
+            }
+          })
+        } catch (e) {
+          if (e instanceof Error && /unique constraint failed/i.test(e.message)) {
+            return NextResponse.json(
+              { error: 'Another import added the same word(s) first. Reload the deck and try again.', duplicates },
+              { status: 409 }
+            )
           }
-        })
+          throw e
+        }
         return NextResponse.json({
           count: rows.length,
           skipped: duplicates.length,
@@ -1055,9 +1141,21 @@ export async function POST(req: NextRequest) {
         // and a failure part-way left a half-deleted tree. FK cascades still
         // remove the words, cards and links.
         db.transaction((tx) => {
+          // ReviewLog has no FK: without this, deleting a deck left its whole
+          // history in analytics, accuracy and the heatmap.
+          tx.delete(reviewLog).where(inArray(reviewLog.deckId, allIds)).run()
           for (const targetId of allIds.reverse()) {
             tx.delete(deck).where(eq(deck.id, targetId)).run()
           }
+          const agg = tx.select({
+            n: sql<number>`count(*)`,
+            c: sql<number>`sum(case when "isCorrect" then 1 else 0 end)`,
+          }).from(reviewLog).get()
+          const set = (key: string, value: string) =>
+            tx.insert(appStat).values({ key, value })
+              .onConflictDoUpdate({ target: appStat.key, set: { value } }).run()
+          set('totalReviews', String(agg?.n ?? 0))
+          set('totalCorrect', String(agg?.c ?? 0))
         })
         return NextResponse.json({ ok: true })
       }
@@ -1066,13 +1164,24 @@ export async function POST(req: NextRequest) {
       case 'claimChallenge': {
         const parsed = ClaimChallengeBody.safeParse(body)
         if (!parsed.success) return NextResponse.json({ error: 'unknown challenge' }, { status: 400 })
+        // The client must claim today's challenge, not whichever reward is
+        // easiest. Without this check a streak-holder could always claim the
+        // "Show Up" reward while the UI was showing a sprint they never did.
+        const currentChallenge = dailyChallengeKey()
+        if (parsed.data.key !== currentChallenge) {
+          return NextResponse.json(
+            { error: `Today's challenge is ${DAILY_CHALLENGE_TITLES[currentChallenge]}` },
+            { status: 400 }
+          )
+        }
         const today = dayKey(new Date())
         const start = new Date(); start.setHours(0, 0, 0, 0)
         const end = new Date(); end.setHours(23, 59, 59, 999)
         // Two numbers, not every row of the day: the old code shipped all of
         // today's full log rows into JS just to count them.
         const [dayAgg] = await db.select({
-          total: sql<number>`count(*)`,
+          // Distinct words: the sprint says "10 words", not "10 attempts".
+          total: sql<number>`count(distinct ${reviewLog.wordId})`,
           correct: sql<number>`sum(case when "isCorrect" then 1 else 0 end)`,
         }).from(reviewLog).where(and(gte(reviewLog.reviewedAt, start), lte(reviewLog.reviewedAt, end)))
         const dayTotal = dayAgg?.total ?? 0
@@ -1090,16 +1199,16 @@ export async function POST(req: NextRequest) {
 
           if (get('challengeClaimedDate', '') === today) return { alreadyClaimed: true as const, reward: 0 }
 
-          const streak = parseInt(get('streak', '0'), 10) || 0
-          const targets: Record<string, { progress: number; target: number; reward: number }> = {
+          const targets: Record<DailyChallengeKey, { progress: number; target: number; reward: number }> = {
             sprint: { progress: dayTotal, target: 10, reward: 35 },
             recall: { progress: dayCorrect, target: 8, reward: 40 },
-            streak: { progress: streak > 0 ? 1 : 0, target: 1, reward: 25 },
+            // A session today, not merely a streak carried over from yesterday.
+            streak: { progress: get('lastSessionDate') === today ? 1 : 0, target: 1, reward: 25 },
           }
-          const challenge = targets[parsed.data.key]
+          const challenge = targets[currentChallenge]
           if (!challenge || challenge.progress < challenge.target) return { incomplete: true as const }
 
-          set('totalXp', String((parseInt(get('totalXp', '0'), 10) || 0) + challenge.reward))
+          addXpTx(tx, challenge.reward)
           set('challengeClaimedDate', today)
           return { alreadyClaimed: false as const, reward: challenge.reward }
         })
@@ -1127,13 +1236,17 @@ export async function POST(req: NextRequest) {
           if (usedDate) {
             const used = new Date(usedDate + 'T00:00:00')
             const nowDay = new Date(today + 'T00:00:00')
-            const cooldown = Math.max(0, 7 - Math.round((nowDay.getTime() - used.getTime()) / 86_400_000))
+            const cooldown = Math.max(0, 7 - daysBetween(used, nowDay))
             if (cooldown > 0) return { error: `Streak shield recharges in ${cooldown} day${cooldown === 1 ? '' : 's'}` } as const
           }
           const last = new Date(lastSession + 'T00:00:00')
           const now = new Date(today + 'T00:00:00')
-          if (Math.round((now.getTime() - last.getTime()) / 86_400_000) <= 1) {
+          const gap = daysBetween(last, now)
+          if (gap <= 1) {
             return { error: 'Your streak does not need repair' } as const
+          }
+          if (gap !== 2) {
+            return { error: 'The shield only forgives one missed day; this streak has expired.' } as const
           }
 
           const repaired = Math.max(1, (parseInt(get('streak', '0'), 10) || 0) + 1)
@@ -1159,11 +1272,14 @@ export async function POST(req: NextRequest) {
         if (patch.autoSpeak !== undefined) await setStat('autoSpeak', String(patch.autoSpeak))
         if (patch.studyText !== undefined) await setStat('studyText', patch.studyText)
         if (patch.aiProvider !== undefined) await setStat('aiProvider', patch.aiProvider)
-        if (patch.openRouterApiKey !== undefined && !patch.openRouterApiKey.includes('...')) {
+        // A masked value echoed back by Settings must never overwrite the real
+        // key. Short keys are masked with bullets, not "...".
+        const isMasked = (v: string) => v.includes('...') || v.includes('•')
+        if (patch.openRouterApiKey !== undefined && !isMasked(patch.openRouterApiKey)) {
           await setStat('openRouterApiKey', patch.openRouterApiKey.trim())
         }
         if (patch.openRouterModel !== undefined) await setStat('openRouterModel', patch.openRouterModel.trim())
-        if (patch.geminiApiKey !== undefined && !patch.geminiApiKey.includes('...')) {
+        if (patch.geminiApiKey !== undefined && !isMasked(patch.geminiApiKey)) {
           await setStat('geminiApiKey', patch.geminiApiKey.trim())
         }
         if (patch.geminiModel !== undefined) await setStat('geminiModel', patch.geminiModel.trim())
@@ -1219,10 +1335,12 @@ export async function POST(req: NextRequest) {
         if (!parsed.success) return NextResponse.json({ error: 'deckId and word required' }, { status: 400 })
         const { deckId, ...fields } = parsed.data
         const wordKey = fields.word.trim().toLowerCase()
+        if (!wordKey) return NextResponse.json({ error: 'Word cannot be empty' }, { status: 400 })
         try {
           const inserted = db.transaction((tx) => {
             const deckRow = tx.select().from(deck).where(eq(deck.id, deckId)).get()
             if (!deckRow) return null
+            if (!deckRow.isCustom) return { readonly: true }
             // Case-insensitive: display casing is preserved, so `eq` on the
             // raw column would miss "Abate" vs "abate".
             const existing = tx.select({ id: word.id }).from(word)
@@ -1238,36 +1356,89 @@ export async function POST(req: NextRequest) {
               catIds = [...new Set([...catIds, ...extraIds])]
             }
             if (catIds.length) {
-              tx.insert(wordCategory).values(catIds.map((cid) => ({ wordId: newWord.id, categoryId: cid }))).run()
+              // Ignore stale ids instead of failing the whole insert on an FK
+              // violation (the old code turned any DB error into "duplicate").
+              const valid = new Set(
+                tx.select({ id: category.id }).from(category)
+                  .where(inArray(category.id, catIds)).all().map((r) => r.id)
+              )
+              const rows = catIds.filter((cid) => valid.has(cid))
+              if (rows.length) {
+                tx.insert(wordCategory).values(rows.map((cid) => ({ wordId: newWord.id, categoryId: cid }))).run()
+              }
             }
             return newWord
           })
           if (!inserted) return NextResponse.json({ error: 'deck not found' }, { status: 404 })
+          if ('readonly' in inserted) {
+            return NextResponse.json({ error: 'This bundled deck is read-only.' }, { status: 403 })
+          }
           if ('duplicate' in inserted) {
             return NextResponse.json({ error: `"${wordKey}" already exists in this deck` }, { status: 409 })
           }
           return NextResponse.json({ id: inserted.id })
-        } catch {
-          return NextResponse.json({ error: `"${wordKey}" already exists in this deck` }, { status: 409 })
+        } catch (e) {
+          // Only a unique-constraint violation means duplicate. Everything
+          // else (disk, schema, FK) is a real failure and must not be blamed
+          // on the user as "already exists".
+          if (e instanceof Error && /unique constraint failed/i.test(e.message)) {
+            return NextResponse.json({ error: `"${wordKey}" already exists in this deck` }, { status: 409 })
+          }
+          throw e
         }
       }
 
       case 'updateWord': {
         const parsed = UpdateWordBody.safeParse(body)
         if (!parsed.success) return NextResponse.json({ error: 'invalid word payload' }, { status: 400 })
-        const { wordId, pos, ipa, definition, example, cefr, synonyms, antonyms, amharic, categoryIds } = parsed.data
+        const { wordId, word: nextWord, pos, ipa, definition, example, cefr, synonyms, antonyms, amharic, categoryIds } = parsed.data
         const existing = await db.select().from(word).where(eq(word.id, wordId)).get()
         if (!existing) return NextResponse.json({ error: 'word not found' }, { status: 404 })
+        const ownerDeck = await db.select({ isCustom: deck.isCustom }).from(deck).where(eq(deck.id, existing.deckId)).get()
+        if (ownerDeck && !ownerDeck.isCustom) {
+          return NextResponse.json({ error: 'This word belongs to a bundled, read-only deck.' }, { status: 403 })
+        }
+        if (categoryIds !== undefined && categoryIds.length) {
+          const found = await db.select({ id: category.id }).from(category).where(inArray(category.id, categoryIds)).all()
+          const valid = new Set(found.map((c) => c.id))
+          const unknown = categoryIds.filter((id) => !valid.has(id))
+          if (unknown.length) {
+            return NextResponse.json({ error: 'One or more categories no longer exist. Reopen the editor and try again.' }, { status: 400 })
+          }
+        }
         const splitList = (s: string) => JSON.stringify(s.split(/[|,]/).map((x) => x.trim()).filter(Boolean))
+        const text = (s?: string | null) => {
+          const value = s?.trim()
+          return value ? value : null
+        }
+        // Every optional field distinguishes "not sent" (undefined) from
+        // "cleared" (''/null). The old code stored '' for cleared fields and
+        // left them untouched when the client omitted them, so the edit dialog
+        // could never actually remove a definition or translation.
         const data: Record<string, unknown> = {}
-        if (pos !== undefined) data.pos = pos
-        if (ipa !== undefined) data.ipa = ipa
-        if (definition !== undefined) data.definitions = JSON.stringify([{ pos: pos ?? existing.pos ?? 'n.', text: definition }])
-        if (example !== undefined) data.examples = example ? JSON.stringify([example]) : null
-        if (cefr !== undefined) data.cefr = cefr ? cefr.trim().toUpperCase() : cefr
-        if (synonyms !== undefined) data.synonyms = synonyms ? splitList(synonyms) : null
-        if (antonyms !== undefined) data.antonyms = antonyms ? splitList(antonyms) : null
-        if (amharic !== undefined) data.amharic = amharic
+        if (nextWord !== undefined) {
+          const trimmed = nextWord.trim()
+          if (!trimmed) return NextResponse.json({ error: 'Word cannot be empty' }, { status: 400 })
+          const clash = await db.select({ id: word.id }).from(word)
+            .where(and(
+              eq(word.deckId, existing.deckId),
+              sql`lower(${word.word}) = lower(${trimmed})`,
+              sql`${word.id} <> ${wordId}`,
+            )).get()
+          if (clash) return NextResponse.json({ error: `"${trimmed}" already exists in this deck` }, { status: 409 })
+          data.word = trimmed
+        }
+        if (pos !== undefined) data.pos = text(pos)
+        if (ipa !== undefined) data.ipa = text(ipa)
+        if (definition !== undefined) {
+          const value = text(definition)
+          data.definitions = value ? JSON.stringify([{ pos: text(pos) ?? existing.pos ?? 'n.', text: value }]) : null
+        }
+        if (example !== undefined) { const value = text(example); data.examples = value ? JSON.stringify([value]) : null }
+        if (cefr !== undefined) data.cefr = cefr?.trim().toUpperCase() || null
+        if (synonyms !== undefined) data.synonyms = text(synonyms) ? splitList(synonyms) : null
+        if (antonyms !== undefined) data.antonyms = text(antonyms) ? splitList(antonyms) : null
+        if (amharic !== undefined) data.amharic = text(amharic)
 
         db.transaction((tx) => {
           if (Object.keys(data).length) tx.update(word).set(data).where(eq(word.id, wordId)).run()
@@ -1283,9 +1454,10 @@ export async function POST(req: NextRequest) {
         // back to page 1 and lose their scroll position.
         const updated = await db.select().from(word).where(eq(word.id, wordId)).get()
         if (!updated) return NextResponse.json({ ok: true })
-        const updatedCats = categoryIds !== undefined
-          ? categoryIds.map((cid) => ({ id: cid, name: cid, color: null }))
-          : (await fetchCategoriesForWords([wordId])).get(wordId) ?? []
+        // Always read the real category rows back. The previous shortcut
+        // returned `{ name: categoryId }`, so saving an edit replaced the
+        // badges in the deck row with raw ids until the next full reload.
+        const updatedCats = (await fetchCategoriesForWords([wordId])).get(wordId) ?? []
         return NextResponse.json({ ok: true, word: parseWord(updated, updatedCats) })
       }
 
@@ -1293,6 +1465,7 @@ export async function POST(req: NextRequest) {
         const parsed = CreateCategoryBody.safeParse(body)
         if (!parsed.success) return NextResponse.json({ error: 'category name required' }, { status: 400 })
         const name = parsed.data.name.trim()
+        if (!name) return NextResponse.json({ error: 'Category name cannot be empty' }, { status: 400 })
         const existing = await db.select().from(category).where(sql`lower(${category.name}) = lower(${name})`).get()
         if (existing) return NextResponse.json({ id: existing.id })
         const id = createId()
@@ -1303,7 +1476,12 @@ export async function POST(req: NextRequest) {
       case 'renameCategory': {
         const parsed = RenameCategoryBody.safeParse(body)
         if (!parsed.success) return NextResponse.json({ error: 'categoryId and name required' }, { status: 400 })
-        await db.update(category).set({ name: parsed.data.name.trim() }).where(eq(category.id, parsed.data.categoryId))
+        const name = parsed.data.name.trim()
+        const clash = await db.select({ id: category.id }).from(category)
+          .where(and(sql`lower(${category.name}) = lower(${name})`, sql`${category.id} <> ${parsed.data.categoryId}`))
+          .get()
+        if (clash) return NextResponse.json({ error: `A category named "${name}" already exists` }, { status: 409 })
+        await db.update(category).set({ name }).where(eq(category.id, parsed.data.categoryId))
         return NextResponse.json({ ok: true })
       }
 
@@ -1318,6 +1496,13 @@ export async function POST(req: NextRequest) {
         const parsed = SetWordCategoriesBody.safeParse(body)
         if (!parsed.success) return NextResponse.json({ error: 'wordId and categoryIds required' }, { status: 400 })
         const { wordId, categoryIds } = parsed.data
+        if (categoryIds.length) {
+          const found = await db.select({ id: category.id }).from(category).where(inArray(category.id, categoryIds)).all()
+          const valid = new Set(found.map((c) => c.id))
+          if (categoryIds.some((id) => !valid.has(id))) {
+            return NextResponse.json({ error: 'One or more categories no longer exist.' }, { status: 400 })
+          }
+        }
         db.transaction((tx) => {
           tx.delete(wordCategory).where(eq(wordCategory.wordId, wordId)).run()
           if (categoryIds.length) {
@@ -1330,7 +1515,27 @@ export async function POST(req: NextRequest) {
       case 'deleteWord': {
         const parsed = IdBody.safeParse(body)
         if (!parsed.success) return NextResponse.json({ error: 'wordId required' }, { status: 400 })
-        await db.delete(word).where(eq(word.id, parsed.data.wordId))
+        const row = await db.select({ deckId: word.deckId }).from(word).where(eq(word.id, parsed.data.wordId)).get()
+        if (!row) return NextResponse.json({ error: 'word not found' }, { status: 404 })
+        const ownerDeck = await db.select({ isCustom: deck.isCustom }).from(deck).where(eq(deck.id, row.deckId)).get()
+        if (ownerDeck && !ownerDeck.isCustom) {
+          return NextResponse.json({ error: 'This word belongs to a bundled, read-only deck.' }, { status: 403 })
+        }
+        // The UI promises the history goes with the word; ReviewLog has no FK,
+        // so remove it explicitly and recompute the totals that drive accuracy.
+        db.transaction((tx) => {
+          tx.delete(reviewLog).where(eq(reviewLog.wordId, parsed.data.wordId)).run()
+          tx.delete(word).where(eq(word.id, parsed.data.wordId)).run()
+          const agg = tx.select({
+            n: sql<number>`count(*)`,
+            c: sql<number>`sum(case when "isCorrect" then 1 else 0 end)`,
+          }).from(reviewLog).get()
+          const set = (key: string, value: string) =>
+            tx.insert(appStat).values({ key, value })
+              .onConflictDoUpdate({ target: appStat.key, set: { value } }).run()
+          set('totalReviews', String(agg?.n ?? 0))
+          set('totalCorrect', String(agg?.c ?? 0))
+        })
         return NextResponse.json({ ok: true })
       }
 
@@ -1358,12 +1563,12 @@ export async function POST(req: NextRequest) {
         const progressKeys = [
           'streak', 'longestStreak', 'lastSessionDate', 'totalXp',
           'totalReviews', 'totalCorrect', 'achievements',
-          'streakShieldUsedDate', 'challengeClaimedDate',
+          'streakShieldUsedDate', 'challengeClaimedDate', 'xpDayKey', 'xpToday',
         ]
         const initialStats: Record<string, string> = {
           streak: '0', longestStreak: '0', lastSessionDate: '', totalXp: '0',
           totalReviews: '0', totalCorrect: '0', achievements: '[]',
-          streakShieldUsedDate: '', challengeClaimedDate: '',
+          streakShieldUsedDate: '', challengeClaimedDate: '', xpDayKey: '', xpToday: '0',
         }
         db.transaction((tx) => {
           tx.delete(reviewLog).run()
@@ -1454,7 +1659,8 @@ export async function POST(req: NextRequest) {
       }
 
       case 'mentorWeeklyReport': {
-        const result = await buildWeeklyCoachReport()
+        const force = typeof body === 'object' && body !== null && (body as { force?: unknown }).force === true
+        const result = await buildWeeklyCoachReport(force)
         return NextResponse.json(result)
       }
 
@@ -1487,7 +1693,7 @@ export async function POST(req: NextRequest) {
         if (!parsed.success) return NextResponse.json({ error: 'nodeId required' }, { status: 400 })
         const node = await db.select().from(mentorNode).where(eq(mentorNode.id, parsed.data.nodeId)).get()
         if (!node) return NextResponse.json({ error: 'node not found' }, { status: 404 })
-        const hints = JSON.parse(node.hints || '[]') as string[]
+        const hints = safeParse<string[]>(node.hints, [])
         const level = Math.min(Math.max(parsed.data.level ?? 1, 1), Math.max(hints.length, 1))
         return NextResponse.json({ action: 'hint', level, text: hints[level - 1] || hints[hints.length - 1] || 'Look again at the target skill.' })
       }
@@ -1508,7 +1714,7 @@ export async function POST(req: NextRequest) {
         if (!node) return NextResponse.json({ error: 'node not found' }, { status: 404 })
         const parentBranch = await db.select().from(mentorBranch).where(eq(mentorBranch.id, node.branchId)).get()
         if (!parentBranch) return NextResponse.json({ error: 'branch not found' }, { status: 404 })
-        const branchRows = await db.insert(mentorBranch).values({ projectId: parentBranch.projectId, parentBranchId: node.branchId, parentNodeId: node.id, title: title || `Branch from node ${node.id.slice(-4)}`, focusTag: focusTag || JSON.parse(node.targetTags || '[]')[0] || 'naturalness', mode, difficultyCeiling, locked: true }).returning()
+        const branchRows = await db.insert(mentorBranch).values({ projectId: parentBranch.projectId, parentBranchId: node.branchId, parentNodeId: node.id, title: title || `Branch from node ${node.id.slice(-4)}`, focusTag: focusTag || safeParse<string[]>(node.targetTags, [])[0] || 'naturalness', mode, difficultyCeiling, locked: true }).returning()
         return NextResponse.json(branchRows[0])
       }
 
@@ -1516,7 +1722,9 @@ export async function POST(req: NextRequest) {
         // Legacy free-form mentor modes remain available; the new agentic flow uses mentorNext/mentorAttempt.
         const { MENTOR_SYSTEM, ollamaChat, buildPracticePrompt, buildWritingFeedbackPrompt, buildConversationSystem, buildExplainPrompt } = await import('@/features/coach/server/ollama')
         const parsed = MentorBody.safeParse(body)
-        if (!parsed.success) return NextResponse.json({ error: 'invalid mentor payload' }, { status: 400 })
+        if (!parsed.success) {
+          return NextResponse.json({ error: parsed.error.issues[0]?.message || 'invalid mentor payload' }, { status: 400 })
+        }
         const { mode } = parsed.data
         let responseText = ''
         if (mode === 'practice') {

@@ -9,6 +9,10 @@ export type ResumeState = {
   label: string
   detail: string
   deckId?: string | null
+  /** Category scope for the global Learn/Review queues (kept separate from deckId). */
+  scope?: string | null
+  /** Display name for `scope`, so Today can restore the category banner. */
+  scopeName?: string | null
   index?: number
   total?: number
   at: number
@@ -38,8 +42,16 @@ export function getResume(): ResumeState | null {
   }
 }
 
-export function clearResume() {
+/**
+ * Clear the saved session. Pass a view to clear only that view's resume —
+ * opening an empty Review must not wipe a saved Learn position.
+ */
+export function clearResume(view?: ResumeState['view']) {
   try {
+    if (view) {
+      const current = getResume()
+      if (!current || current.view !== view) return
+    }
     localStorage.removeItem(KEY)
   } catch {
     /* storage unavailable */
@@ -51,12 +63,15 @@ export function resumeIndexFor(
   view: ResumeState['view'],
   total: number,
   deckId?: string | null,
+  scope?: string | null,
 ): number {
   const resume = getResume()
   if (!resume || resume.view !== view || typeof resume.index !== 'number') return 0
-  // Scope the restore to the same deck/scope the user is actually in: a saved
-  // index from a different deck (or a extra-category run) must not leak over.
+  // Scope the restore to the same deck/category the user is actually in: a
+  // saved index from a different deck (or a category-filtered run) must not
+  // leak over into a different queue.
   if ((resume.deckId ?? null) !== (deckId ?? null)) return 0
+  if ((resume.scope ?? null) !== (scope ?? null)) return 0
   if (total <= 1) return 0
   return Math.max(0, Math.min(resume.index, total - 1))
 }

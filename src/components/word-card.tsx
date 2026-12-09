@@ -88,6 +88,11 @@ export function WordCard({
 }) {
   const storeAutoSpeak = useAppStore((s) => s.autoSpeak)
   const autoSpeak = propAutoSpeak ?? storeAutoSpeak
+  // Fall back to the saved preferences when the parent does not pass them.
+  const storeVoice = useAppStore((s) => s.ttsVoice)
+  const storeRate = useAppStore((s) => s.ttsRate)
+  const voice = ttsVoice ?? storeVoice
+  const rate = ttsRate ?? storeRate
   const [hint, setHint] = useState(false)
   const [localRevealedWordId, setLocalRevealedWordId] = useState<string | null>(null)
   const revealed = showDefinition || localRevealedWordId === word.id
@@ -104,15 +109,15 @@ export function WordCard({
     lastSpokenIdRef.current = word.id
     const id = window.setTimeout(() => {
       markSpeaking()
-      speak(word.word, { voice: ttsVoice, rate: ttsRate })
+      speak(word.word, { voice, rate })
     }, 200)
     return () => window.clearTimeout(id)
-  }, [autoSpeak, hideWord, word.id, word.word, ttsVoice, ttsRate, markSpeaking])
+  }, [autoSpeak, hideWord, word.id, word.word, voice, rate, markSpeaking])
 
   const hear = () => {
     playSound('tap')
     markSpeaking()
-    if (!speak(word.word, { voice: ttsVoice, rate: ttsRate })) {
+    if (!speak(word.word, { voice, rate })) {
       toast.error('Pronunciation is unavailable in this browser.')
     }
   }

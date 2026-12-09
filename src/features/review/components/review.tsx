@@ -16,8 +16,8 @@ import { XpPopLayer, popXpAt, useXpPops } from '@/components/feedback/xp-pop'
 import { speak } from '@/lib/tts'
 import { buzz, playSound } from '@/lib/feel'
 import { calculateSm2, GRADE_XP, type Grade, type SrsCard } from '@/lib/srs'
-import { resumeIndexFor, saveResume } from '@/lib/resume'
-import { isTypingTarget } from '@/hooks/use-shortcuts'
+import { clearResume, saveResume } from '@/lib/resume'
+import { isActivationTarget, isTypingTarget } from '@/hooks/use-shortcuts'
 import { useSpeakingTimer } from '@/hooks/use-speaking-timer'
 import { gradeEnter, gradeExit, listItem, stagger, useMotionSafe } from '@/lib/motion'
 import { toast } from 'sonner'
@@ -80,6 +80,8 @@ type ReviewHistoryItem = {
   grade: Grade
   xp: number
   passed: boolean
+  /** Combo before this grade, so Undo restores it exactly. */
+  prevCombo: number
   /** Matches the pending-submit queue entry so Undo can cancel the write. */
   key: string
 }
@@ -102,6 +104,8 @@ export function ReviewView() {
   const [levelAfter, setLevelAfter] = useState('')
   const [streak, setStreak] = useState(0)
   const [newAfter, setNewAfter] = useState(0)
+  const [dueAfter, setDueAfter] = useState(0)
+  const [newMode, setNewMode] = useState(false)
   const { speaking, markSpeaking } = useSpeakingTimer()
   // Read bookmark state from localStorage — use lazy initialization to avoid
   // synchronous setState in effect (React 19 best practice).
@@ -185,12 +189,16 @@ export function ReviewView() {
       // Nothing due yet (brand-new account) → practice the newest words so
       // Review is never a dead end; real due cards always come first (B1).
       const list = due.length ? due : fresh
+      setNewMode(!due.length && list.length > 0)
       setCards(list)
       setTtsVoice(settings.ttsVoice)
       setTtsRate(settings.ttsRate)
       setLevelBefore(stats.level.name)
       setStreak(stats.streak)
-      const start = list.length ? resumeIndexFor('review', list.length, null) : 0
+      // The queue is refetched from the server and already-graded cards are
+      // gone, so a saved position is meaningless (it would skip the next N
+      // cards). Always start at the front of the remaining queue.
+      const start = 0
       setIdx(start)
       setRevealed(false)
       setDone(false)
@@ -203,9 +211,14 @@ export function ReviewView() {
           view: 'review',
           label: 'Review',
           detail: `${list.length - start} due`,
-          index: start,
+          deckId: null,
+          scope: studyCategory?.id ?? null,
+          scopeName: studyCategory?.name ?? null,
+          index: 0,
           total: list.length,
         })
+      } else {
+        clearResume('review')
       }
       setLoadFailed(false)
     } catch {
@@ -291,7 +304,9 @@ export function ReviewView() {
   }, [])
 
   const undoGrade = useCallback(() => {
-    if (done || history.length === 0) return
+    // While a grade (and especially the final flush) is in flight the queued
+    // write may already be committed; undoing then would double-grade.
+    if (done || gradingRef.current || history.length === 0) return
     const prev = history[history.length - 1]
     setHistory((h) => h.slice(0, -1))
     // Cancel the queued server write for this card, if it hasn't flushed.
@@ -300,23 +315,35 @@ export function ReviewView() {
     setRevealed(true)
     if (prev.passed) setCorrectCount((c) => Math.max(0, c - 1))
     setXpEarned((x) => Math.max(0, x - prev.xp))
-    setCombo((c) => Math.max(0, c - 1))
+    // Restore the exact pre-grade combo: a failed grade had reset it to 0.
+    setCombo(prev.prevCombo)
+    // Persist the restored position, otherwise a reload resumes on the card we
+    // just un-graded.
+    saveResume({
+      view: 'review',
+      label: 'Review',
+      detail: `${cards.length - prev.index} due`,
+      deckId: null,
+      scope: studyCategory?.id ?? null,
+      scopeName: studyCategory?.name ?? null,
+      index: 0,
+      total: cards.length,
+    })
     toast.info(`Restored "${prev.card.word.word}" for re-grading`)
     playSound('tap')
-  }, [done, history])
+  }, [cards.length, done, history, studyCategory])
 
   const grade = useCallback(
     async (g: Grade, e?: { clientX: number; clientY: number }, buttonIndex?: number) => {
-      if (!current || !revealed || gradingRef.current) return
+      if (!current || !revealed || gradingRef.current || done) return
       gradingRef.current = true
       setLastGrade(g)
       const passed = g >= 3
 
-      // Streak fire bonus: +20% XP if combo >= 2
-      let xp = GRADE_XP[g]
-      if (passed && combo >= 2) {
-        xp = Math.round(xp * 1.2)
-      }
+      // XP shown must equal XP persisted. The old local +20% combo bonus was
+      // never sent to the server, so the session summary promised more XP than
+      // the account actually received. Combo still drives sound/visuals.
+      const xp = GRADE_XP[g]
 
       if (passed) {
         const nextCombo = combo + 1
@@ -347,7 +374,7 @@ export function ReviewView() {
       if (passed) setCorrectCount((c) => c + 1)
       setXpEarned((x) => x + xp)
       const key = `${idx}:${current.word.id}`
-      setHistory((h) => [...h, { card: current, index: idx, grade: g, xp, passed, key }])
+      setHistory((h) => [...h, { card: current, index: idx, grade: g, xp, passed, prevCombo: combo, key }])
       // Queue the write; it flushes on finish (or unmount) so Undo can
       // still cancel it. Nothing has reached the server at this point.
       pendingSubmits.current.push({ key, wordId: current.word.id, grade: g })
@@ -360,9 +387,20 @@ export function ReviewView() {
           setLevelAfter(stats.level.name)
           setStreak(stats.streak)
           setNewAfter(stats.newCount)
+          if (studyCategory) {
+            // The dashboard count is global; a category-scoped session must
+            // only offer a CTA for cards that belong to that category.
+            const remaining = await api.getReviewableCards(null, 100, studyCategory.id)
+            setDueAfter(remaining.length)
+          } else {
+            setDueAfter(stats.dueCount)
+          }
         } catch {
           /* offline */
         }
+        // The session is finished: a leftover resume entry would otherwise
+        // offer "Resume Review" on a queue that no longer exists.
+        clearResume('review')
         setDone(true)
         gradingRef.current = false
         return
@@ -375,16 +413,20 @@ export function ReviewView() {
         view: 'review',
         label: 'Review',
         detail: `${cards.length - nextIdx} due`,
-        index: nextIdx,
+        deckId: null,
+        scope: studyCategory?.id ?? null,
+        scopeName: studyCategory?.name ?? null,
+        index: 0,
         total: cards.length,
       })
     },
-    [cards.length, combo, current, flushPending, idx, pop, revealed]
+    [cards.length, combo, current, done, flushPending, idx, pop, revealed, studyCategory]
   )
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return
+      if (isActivationTarget(e.target) && (e.key === ' ' || e.key === 'Enter')) return
 
       // Undo: Cmd+Z or Ctrl+Z
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
@@ -464,9 +506,16 @@ export function ReviewView() {
           }}
           onDone={() => navigate('today')}
         />
-        {newAfter > 0 ? (
+        {dueAfter > 0 ? (
           <NextStep
-            title="Queue cleared"
+            title="More cards are due"
+            hint={`${dueAfter} card${dueAfter === 1 ? ' is' : 's are'} still due. One more short batch clears the day.`}
+            actionLabel={`Review remaining ${dueAfter}`}
+            onAction={() => { void load() }}
+          />
+        ) : newAfter > 0 ? (
+          <NextStep
+            title="Due queue cleared"
             hint={`${newAfter} word${newAfter === 1 ? '' : 's'} have never been studied. Learning them now is the best use of a fresh head.`}
             actionLabel="Learn new words"
             onAction={() => navigate('learn')}
@@ -563,7 +612,7 @@ export function ReviewView() {
         <div>
           <div className="label text-primary">Review</div>
           <div className="mt-0.5 text-sm text-muted-foreground num">
-            {idx + 1} / {cards.length} due
+            {idx + 1} / {cards.length} {newMode ? 'new' : 'due'}
           </div>
         </div>
 
@@ -574,7 +623,7 @@ export function ReviewView() {
             className="flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1 text-xs font-bold text-amber-600 dark:text-amber-400 combo-fire shadow-xs"
           >
             <Flame className="h-3.5 w-3.5 fill-amber-500 text-amber-500 animate-pulse" />
-            <span>{combo}× Streak Fire (+1.2× XP)</span>
+            <span>{combo}× Streak Fire</span>
           </motion.div>
         ) : null}
 

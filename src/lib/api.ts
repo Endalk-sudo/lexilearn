@@ -60,6 +60,52 @@ async function getJSON<T>(action: string, params: Record<string, string | number
   }
 }
 
+const REVIEW_QUEUE_KEY = 'lexilearn-pending-reviews'
+
+type QueuedReview = { wordId: string; grade: Grade; mode: string; at: number }
+
+function readReviewQueue(): QueuedReview[] {
+  try {
+    const raw = localStorage.getItem(REVIEW_QUEUE_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function writeReviewQueue(queue: QueuedReview[]) {
+  try {
+    localStorage.setItem(REVIEW_QUEUE_KEY, JSON.stringify(queue.slice(-500)))
+  } catch {
+    /* storage unavailable — the answer cannot be queued */
+  }
+}
+
+function enqueueReview(item: Omit<QueuedReview, 'at'>) {
+  writeReviewQueue([...readReviewQueue(), { ...item, at: Date.now() }])
+}
+
+/** Replay answers captured while the local server was unreachable. */
+export async function flushQueuedReviews(): Promise<number> {
+  const queue = readReviewQueue()
+  if (!queue.length) return 0
+  const remaining: QueuedReview[] = []
+  let sent = 0
+  for (const item of queue) {
+    try {
+      await postJSON('review', { wordId: item.wordId, grade: item.grade, mode: item.mode })
+      sent++
+    } catch (error) {
+      if (error instanceof TypeError) remaining.push(item)
+      // A rejected review (e.g. word deleted) is dropped rather than retried.
+    }
+  }
+  writeReviewQueue(remaining)
+  if (sent) bustActions('dashboard', 'analytics')
+  return sent
+}
+
 async function postJSON<T>(action: string, body: unknown): Promise<T> {
   const url = new URL(BASE, window.location.origin)
   url.searchParams.set('action', action)
@@ -74,17 +120,6 @@ async function postJSON<T>(action: string, body: unknown): Promise<T> {
     throw new Error(err.error || `HTTP ${res.status}`)
   }
   return res.json()
-}
-
-/** Retry a failed API call with exponential backoff. */
-async function withRetry<T>(fn: () => Promise<T>, retries = 2, delay = 500): Promise<T> {
-  try {
-    return await fn()
-  } catch (error) {
-    if (retries <= 0) throw error
-    await new Promise((resolve) => setTimeout(resolve, delay))
-    return withRetry(fn, retries - 1, delay * 2)
-  }
 }
 
 // ---------- Types ----------
@@ -122,8 +157,9 @@ export type SrsCardDTO = {
   easeFactor: number
   interval: number
   repetitions: number
-  nextReview: Date
-  lastReviewed: Date | null
+  // JSON wire format: these are ISO strings, not Date objects.
+  nextReview: string
+  lastReviewed: string | null
   status: string
   totalReviews: number
   correctReviews: number
@@ -139,7 +175,10 @@ export type DashboardStats = {
   dueCount: number
   newCount: number
   learnedToday: number
+  /** Display streak: zero once more than one day has been missed. */
   streak: number
+  /** Raw stored streak, used by the one-day repair shield. */
+  storedStreak: number
   longestStreak: number
   lastSessionDate: string
   streakShieldAvailable: boolean
@@ -257,12 +296,25 @@ export type DeckPageQuery = {
 export const api = {
   getNewCards: (deckId: string | null, limit = 10, categoryId?: string | null) => getJSON<CardWithWord[]>('new', { deckId, limit, categoryId }),
   getReviewableCards: (deckId: string | null, limit = 50, categoryId?: string | null) => getJSON<CardWithWord[]>('reviewable', { deckId, limit, categoryId }),
-  submitReview: (wordId: string, grade: Grade, mode: 'review' | 'learn' | 'dictation' | 'deck' = 'review') =>
-    withRetry(() => postJSON<{ ok: boolean }>('review', { wordId, grade, mode })).then((r) => {
-      // Every answer moves XP, streaks and counts — drop cached aggregates.
+  /** Words in scope regardless of due date — for dictation / endless deck drills. */
+  getPracticeWords: (deckId: string | null, limit = 50, categoryId?: string | null) => getJSON<WordDTO[]>('practiceWords', { deckId, limit, categoryId }),
+  // Deliberately not retried: a lost response after the server committed would
+  // double-log the grade and award XP twice. A network failure (server down)
+  // is stored in a local queue and replayed when it comes back, so an offline
+  // study session is not silently discarded.
+  submitReview: async (wordId: string, grade: Grade, mode: 'review' | 'learn' | 'dictation' | 'deck' = 'review') => {
+    try {
+      const r = await postJSON<{ ok: boolean }>('review', { wordId, grade, mode })
       bustActions('dashboard', 'analytics')
       return r
-    }),
+    } catch (error) {
+      if (error instanceof TypeError) {
+        enqueueReview({ wordId, grade, mode })
+        return { ok: true, queued: true }
+      }
+      throw error
+    }
+  },
   getDecks: () => getJSON<DeckSummary[]>('decks'),
   getDeck: (deckId: string, page: DeckPageQuery = {}) => getJSON<DeckDetail>('deck', {
     deckId,
@@ -273,6 +325,11 @@ export const api = {
   }),
   createCustomDeck: (name: string, description: string, words: { word: string; pos?: string; ipa?: string; definition?: string; example?: string; cefr?: string; synonyms?: string; antonyms?: string; amharic?: string; categories?: string[] }[], parentId?: string | null) =>
     postJSON<{ id: string; count: number; skipped?: number }>('createDeck', { name, description, words, parentId }).then((r) => {
+      bustActions('decks', 'dashboard', 'analytics', 'categories')
+      return r
+    }),
+  updateDeck: (deckId: string, fields: { name?: string; description?: string | null; parentId?: string | null }) =>
+    postJSON<{ ok: boolean }>('updateDeck', { deckId, ...fields }).then((r) => {
       bustActions('decks', 'dashboard', 'analytics', 'categories')
       return r
     }),
@@ -290,7 +347,7 @@ export const api = {
       bustActions('decks', 'dashboard', 'analytics', 'categories')
       return r
     }),
-  updateWord: (wordId: string, fields: { pos?: string; ipa?: string; definition?: string; example?: string; cefr?: string; synonyms?: string; antonyms?: string; amharic?: string; categoryIds?: string[] }) =>
+  updateWord: (wordId: string, fields: { word?: string; pos?: string; ipa?: string; definition?: string; example?: string; cefr?: string; synonyms?: string; antonyms?: string; amharic?: string; categoryIds?: string[] }) =>
     postJSON<{ ok: boolean; word?: WordDTO }>('updateWord', { wordId, ...fields }).then((r) => {
       // Definitions feed deck search; categories feed counts.
       bustActions('categories')
@@ -334,6 +391,7 @@ export const api = {
     return r
   }),
   searchWords: (query: string) => getJSON<WordDTO[]>('search', { query }),
+  getStarredWords: (words: string[]) => getJSON<WordDTO[]>('starred', { words: words.join(',') }),
   repairStreak: () => postJSON<{ ok: boolean; streak: number }>('repairStreak', {}).then((r) => {
     bustActions('dashboard', 'analytics')
     return r

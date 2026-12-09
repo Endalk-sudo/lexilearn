@@ -52,8 +52,8 @@ prompt
 
 server.log
 
-# local database
-/db/
-!.gitkeep
+# local database (keep the directory itself so a fresh clone can start)
+/db/*
+!/db/.gitkeep
 # Skills directory
 /skills/

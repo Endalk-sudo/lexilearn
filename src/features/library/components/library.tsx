@@ -33,14 +33,14 @@ import {
   AlertDialogTitle, AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
 import {
-  Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
+  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog'
 import { CSV_FORMAT_HINT, CSV_PLACEHOLDER, parseCsv, splitCategoryNames } from '@/features/library/lib/csv-parser'
 import { posKey } from '@/features/library/lib/pos'
-import { speak } from '@/lib/tts'
+import { speakWithPrefs } from '@/lib/tts'
 import { playSound } from '@/lib/feel'
 import { toast } from 'sonner'
-import { cn } from '@/lib/utils'
+import { cn, errorMessage } from '@/lib/utils'
 import { listItem, stagger, useMotionSafe } from '@/lib/motion'
 import { isTypingTarget } from '@/hooks/use-shortcuts'
 
@@ -514,8 +514,8 @@ function CreateDeckDialog({
       reset()
       onOpenChange(false)
       onCreated(result.id)
-    } catch {
-      toast.error('Could not create the deck')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not create the deck'))
     } finally {
       setCreating(false)
     }
@@ -628,6 +628,7 @@ function DictionaryPanel() {
   const navigate = useAppStore((s) => s.navigate)
   const [results, setResults] = useState<WordDTO[]>([])
   const [resultsFor, setResultsFor] = useState('')
+  const [searchError, setSearchError] = useState(false)
   const [selected, setSelected] = useState<WordDTO | null>(null)
   const [cefrFilter, setCefrFilter] = useState<'all' | 'A' | 'B' | 'C'>('all')
   const [posFilter, setPosFilter] = useState<'all' | 'noun' | 'verb' | 'adj' | 'adv'>('all')
@@ -660,7 +661,10 @@ function DictionaryPanel() {
   const pending = !!trimmed && resultsFor !== trimmed
 
   useEffect(() => {
-    if (!trimmed) {
+    // With no query, the Starred chip still needs data: fetch exactly the
+    // bookmarked words. Leaving this branch empty made the filter look broken.
+    const wantStarred = onlyStarred && !trimmed
+    if (!trimmed && !wantStarred) {
       // Deferred so the effect body never sets state synchronously
       // (react-hooks/set-state-in-effect).
       const id = window.setTimeout(() => {
@@ -673,21 +677,27 @@ function DictionaryPanel() {
     let cancelled = false
     const id = window.setTimeout(async () => {
       try {
-        const list = await api.searchWords(trimmed)
+        const list = wantStarred
+          ? await api.getStarredWords(bookmarkedList)
+          : await api.searchWords(trimmed)
         if (cancelled) return
         setResults(list)
+        setSearchError(false)
       } catch {
         if (cancelled) return
-        /* offline: keep the last results */
+        // Do not leave the previous query's words on screen under a new query:
+        // that looked like a successful search with the wrong results.
+        setResults([])
+        setSearchError(true)
       } finally {
         if (!cancelled) setResultsFor(trimmed)
       }
-    }, 180)
+    }, wantStarred ? 0 : 180)
     return () => {
       cancelled = true
       window.clearTimeout(id)
     }
-  }, [trimmed])
+  }, [bookmarkedList, onlyStarred, trimmed])
 
   const filteredResults = useMemo(() => {
     return results.filter((w) => {
@@ -795,8 +805,9 @@ function DictionaryPanel() {
         )}
       </div>
 
-      {/* Filter Chips Bar */}
-      {results.length > 0 ? (
+      {/* Filter Chips Bar — always available on the dictionary tab so
+          "Starred" and level/type filters can be used without a query. */}
+      {!pending ? (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider mr-1">Level:</span>
           {(['all', 'A', 'B', 'C'] as const).map((lvl) => (
@@ -902,7 +913,12 @@ function DictionaryPanel() {
         />
       ) : filteredResults.length === 0 ? (
         <div className="surface p-6 text-center space-y-2 rounded-2xl border-none">
-          <p className="text-sm font-semibold text-foreground">No words match the selected filters.</p>
+          <p className="text-sm font-semibold text-foreground">
+            {searchError ? "Couldn't search your dictionary." : 'No words match the selected filters.'}
+          </p>
+          {searchError ? (
+            <p className="text-xs text-muted-foreground">The local server may be offline. Try again in a moment.</p>
+          ) : null}
           {onlyStarred && bookmarkedList.length === 0 ? (
             <p className="text-xs text-muted-foreground">Star words with the ☆ button to build a favorites list first.</p>
           ) : null}
@@ -987,7 +1003,7 @@ function DictionaryPanel() {
                       aria-label={`Hear ${word.word}`}
                       onClick={(e) => {
                         e.stopPropagation()
-                        if (!speak(word.word)) toast.error('Pronunciation is unavailable in this browser.')
+                        if (!speakWithPrefs(word.word)) toast.error('Pronunciation is unavailable in this browser.')
                       }}
                     >
                       <Volume2 className="h-4 w-4" />
@@ -998,7 +1014,7 @@ function DictionaryPanel() {
             </div>
 
             <div className="lg:col-span-7 sticky top-6">
-              {activeWord ? <WordCard key={activeWord.id} word={activeWord} autoSpeak={false} /> : null}
+              {activeWord ? <WordCard key={activeWord.id} word={activeWord} /> : null}
             </div>
           </div>
 
@@ -1010,7 +1026,7 @@ function DictionaryPanel() {
                   <ArrowLeft className="h-4 w-4" />
                   Back to results
                 </Button>
-                <WordCard key={selected.id} word={selected} autoSpeak={false} />
+                <WordCard key={selected.id} word={selected} />
               </div>
             ) : (
               <ul className="space-y-2">
@@ -1046,7 +1062,7 @@ function DictionaryPanel() {
                       variant="ghost"
                       aria-label={`Hear ${word.word}`}
                       onClick={() => {
-                        if (!speak(word.word)) toast.error('Pronunciation is unavailable in this browser.')
+                        if (!speakWithPrefs(word.word)) toast.error('Pronunciation is unavailable in this browser.')
                       }}
                     >
                       <Volume2 className="h-4 w-4" />
@@ -1090,10 +1106,12 @@ function DeckWordRow({
   word,
   onEdit,
   onDelete,
+  readOnly = false,
 }: {
   word: DeckWord
   onEdit: (w: DeckWord) => void
   onDelete: (w: DeckWord) => void
+  readOnly?: boolean
 }) {
   return (
     <div className="surface flex items-start justify-between gap-3 p-4 rounded-2xl border-none">
@@ -1135,29 +1153,33 @@ function DeckWordRow({
           aria-label={`Hear ${word.word}`}
           className="h-8 w-8 rounded-xl hover:shadow-neu-sm active:shadow-neu-pressed transition-all"
           onClick={() => {
-            if (!speak(word.word)) toast.error('Pronunciation is unavailable in this browser.')
+            if (!speakWithPrefs(word.word)) toast.error('Pronunciation is unavailable in this browser.')
           }}
         >
           <Volume2 className="h-4 w-4" />
         </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          aria-label={`Edit ${word.word}`}
-          className="h-8 w-8 rounded-xl hover:shadow-neu-sm active:shadow-neu-pressed transition-all"
-          onClick={() => onEdit(word)}
-        >
-          <Pencil className="h-4 w-4" />
-        </Button>
-        <Button
-          size="icon"
-          variant="ghost"
-          aria-label={`Delete ${word.word}`}
-          className="h-8 w-8 rounded-xl text-muted-foreground hover:text-destructive hover:shadow-neu-sm active:shadow-neu-pressed transition-all"
-          onClick={() => onDelete(word)}
-        >
-          <Trash2 className="h-4 w-4" />
-        </Button>
+        {!readOnly ? (
+          <>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label={`Edit ${word.word}`}
+              className="h-8 w-8 rounded-xl hover:shadow-neu-sm active:shadow-neu-pressed transition-all"
+              onClick={() => onEdit(word)}
+            >
+              <Pencil className="h-4 w-4" />
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label={`Delete ${word.word}`}
+              className="h-8 w-8 rounded-xl text-muted-foreground hover:text-destructive hover:shadow-neu-sm active:shadow-neu-pressed transition-all"
+              onClick={() => onDelete(word)}
+            >
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          </>
+        ) : null}
       </div>
     </div>
   )
@@ -1186,6 +1208,12 @@ export function DeckDetailView() {
   const [editing, setEditing] = useState<DeckWord | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; word: string } | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [deckDeleteOpen, setDeckDeleteOpen] = useState(false)
+  const [deletingDeck, setDeletingDeck] = useState(false)
+  const [editDeckOpen, setEditDeckOpen] = useState(false)
+  const [deckNameDraft, setDeckNameDraft] = useState('')
+  const [deckDescDraft, setDeckDescDraft] = useState('')
+  const [savingDeck, setSavingDeck] = useState(false)
   // Tapping "Study" on a deck row lands here ready to study: seed from the
   // one-shot store flag, then clear it so coming back to this same deck later
   // doesn't re-trigger. Clearing the store is not a React setState, so React
@@ -1242,7 +1270,11 @@ export function DeckDetailView() {
   const loadFirstPage = useCallback(async () => {
     if (!deckId) return
     const seq = ++seqRef.current
+    // A filter/deck change during loadMore used to leave loadingMore stuck
+    // true (its finally block is generation-guarded), freezing infinite scroll.
+    inFlightRef.current = false
     setLoading(true)
+    setLoadingMore(false)
     setLoadMoreError(false)
     try {
       const detail = await api.getDeck(deckId, {
@@ -1323,7 +1355,9 @@ export function DeckDetailView() {
   // page too short to push the sentinel out of view keeps loading until it is.
   useEffect(() => {
     const el = sentinelRef.current
-    if (!el || !hasMore || loading || loadingMore || rows.length >= MAX_RENDERED_ROWS) return
+    // After a failure, wait for the explicit Retry button instead of
+    // re-subscribing to a still-intersecting sentinel and hammering the API.
+    if (!el || !hasMore || loading || loadingMore || loadMoreError || rows.length >= MAX_RENDERED_ROWS) return
     const io = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) void loadMore()
@@ -1332,7 +1366,7 @@ export function DeckDetailView() {
     )
     io.observe(el)
     return () => io.disconnect()
-  }, [hasMore, pagesLoaded, loading, loadingMore, loadMore, rows.length])
+  }, [hasMore, pagesLoaded, loading, loadingMore, loadMore, loadMoreError, rows.length])
 
   const removeWord = async (wordId: string) => {
     // Optimistic: drop the row and keep scroll position and the loaded window.
@@ -1348,8 +1382,8 @@ export function DeckDetailView() {
     try {
       await api.deleteWord(wordId)
       toast.success('Word removed')
-    } catch {
-      toast.error('Could not remove that word')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not remove that word'))
       // Reconcile against the server rather than guess.
       void loadFirstPage()
     } finally {
@@ -1469,10 +1503,12 @@ export function DeckDetailView() {
               <FolderPlus className="h-4 w-4" />
               Sub-deck
             </Button>
-            <Button variant="outline" size="sm" onClick={() => setBulkOpen(true)}>
-              <Upload className="h-4 w-4" />
-              Import
-            </Button>
+            {deck.isCustom ? (
+              <Button variant="outline" size="sm" onClick={() => setBulkOpen(true)}>
+                <Upload className="h-4 w-4" />
+                Import
+              </Button>
+            ) : null}
             <Button
               variant="soft"
               size="sm"
@@ -1493,10 +1529,30 @@ export function DeckDetailView() {
               <Play className="h-4 w-4" />
               {studying ? 'Close study' : 'Study deck'}
             </Button>
-            <Button size="sm" onClick={() => setAddOpen(true)}>
-              <Plus className="h-4 w-4" />
-              Add word
-            </Button>
+            {deck.isCustom ? (
+              <>
+                <Button size="sm" onClick={() => setAddOpen(true)}>
+                  <Plus className="h-4 w-4" />
+                  Add word
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setDeckNameDraft(deck.name)
+                    setDeckDescDraft(deck.description ?? '')
+                    setEditDeckOpen(true)
+                  }}
+                >
+                  <Pencil className="h-4 w-4" />
+                  Edit deck
+                </Button>
+                <Button variant="outline" size="sm" onClick={() => setDeckDeleteOpen(true)}>
+                  <Trash2 className="h-4 w-4" />
+                  Delete deck
+                </Button>
+              </>
+            ) : null}
           </>
         }
       />
@@ -1624,6 +1680,7 @@ export function DeckDetailView() {
                     <motion.li key={word.id} variants={v(listItem)} transition={t()} className="cv-auto">
                       <DeckWordRow
                         word={word}
+                        readOnly={!deck.isCustom}
                         onEdit={setEditing}
                         onDelete={(w) => setDeleteTarget({ id: w.id, word: w.word })}
                       />
@@ -1636,6 +1693,7 @@ export function DeckDetailView() {
                       <li key={word.id} className="cv-auto">
                         <DeckWordRow
                           word={word}
+                          readOnly={!deck.isCustom}
                           onEdit={setEditing}
                           onDelete={(w) => setDeleteTarget({ id: w.id, word: w.word })}
                         />
@@ -1724,6 +1782,80 @@ export function DeckDetailView() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <AlertDialog open={deckDeleteOpen} onOpenChange={(open) => { if (!open && !deletingDeck) setDeckDeleteOpen(false) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete “{deck.name}”?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This removes the deck, its sub-decks, every word inside them and their review
+              history. This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingDeck}>Keep deck</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              disabled={deletingDeck}
+              onClick={async () => {
+                setDeletingDeck(true)
+                try {
+                  await api.deleteDeck(deck.id)
+                  toast.success('Deck deleted')
+                  navigate('library', { libraryTab: 'decks' })
+                } catch (e) {
+                  toast.error(errorMessage(e, 'Could not delete the deck'))
+                } finally {
+                  setDeletingDeck(false)
+                  setDeckDeleteOpen(false)
+                }
+              }}
+            >
+              {deletingDeck ? 'Deleting…' : 'Delete deck'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <Dialog open={editDeckOpen} onOpenChange={(open) => { if (!open && !savingDeck) setEditDeckOpen(false) }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Edit deck</DialogTitle>
+            <DialogDescription>Rename the deck or update its description.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <div>
+              <Label htmlFor="deck-name">Name</Label>
+              <Input id="deck-name" value={deckNameDraft} onChange={(e) => setDeckNameDraft(e.target.value)} maxLength={200} />
+            </div>
+            <div>
+              <Label htmlFor="deck-desc">Description</Label>
+              <Textarea id="deck-desc" value={deckDescDraft} onChange={(e) => setDeckDescDraft(e.target.value)} maxLength={2000} className="min-h-[80px]" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditDeckOpen(false)} disabled={savingDeck}>Cancel</Button>
+            <Button
+              disabled={savingDeck || !deckNameDraft.trim()}
+              onClick={async () => {
+                setSavingDeck(true)
+                try {
+                  await api.updateDeck(deck.id, { name: deckNameDraft.trim(), description: deckDescDraft.trim() || null })
+                  toast.success('Deck updated')
+                  setDeck((prev) => prev && { ...prev, name: deckNameDraft.trim(), description: deckDescDraft.trim() || null })
+                  setEditDeckOpen(false)
+                } catch (e) {
+                  toast.error(errorMessage(e, 'Could not update the deck'))
+                } finally {
+                  setSavingDeck(false)
+                }
+              }}
+            >
+              {savingDeck ? 'Saving…' : 'Save'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <WordFormDialog
         open={addOpen}

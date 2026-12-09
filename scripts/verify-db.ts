@@ -40,12 +40,15 @@ async function main() {
   const wordCount = await db.$count(s.word)
   check('words exist', wordCount > 0, `${wordCount.toLocaleString('en-US')} word(s)`)
 
+  // Custom words may legitimately omit definitions/CEFR; only the bundled
+  // curated decks promise complete rows.
   const missingRequired = await db
     .select({ n: sql<number>`count(*)` })
     .from(s.word)
-    .where(sql`${s.word.word} = '' or ${s.word.definitions} is null or ${s.word.cefr} is null`)
+    .innerJoin(s.deck, eq(s.word.deckId, s.deck.id))
+    .where(sql`${s.deck.isCustom} = 0 and (${s.word.word} = '' or ${s.word.definitions} is null or ${s.word.cefr} is null)`)
     .get()
-  check('every word has word/definitions/cefr', (missingRequired?.n ?? 0) === 0, `${missingRequired?.n ?? 0} incomplete`)
+  check('curated words have word/definitions/cefr', (missingRequired?.n ?? 0) === 0, `${missingRequired?.n ?? 0} incomplete`)
 
   const orphanWords = await db
     .select({ n: sql<number>`count(*)` })
@@ -74,6 +77,18 @@ async function main() {
     .where(sql`instr(lower(${s.word.word}), 'a') > 0`)
     .limit(1)
   check('search returns a result for "a"', search.length > 0)
+
+  const orphanCards = await db
+    .select({ n: sql<number>`count(*)` })
+    .from(s.srsCard)
+    .leftJoin(s.word, eq(s.srsCard.wordId, s.word.id))
+    .where(sql`${s.word.id} is null`)
+    .get()
+  check('no orphaned SRS cards', (orphanCards?.n ?? 0) === 0, `${orphanCards?.n ?? 0} orphan(s)`)
+
+  const categoryLinks = await db.$count(s.wordCategory)
+  const categoryCount = await db.$count(s.category)
+  console.log(`  · categories: ${categoryCount} (${categoryLinks.toLocaleString('en-US')} word links)`)
 
   const due = await db.$count(s.srsCard, sql`${s.srsCard.nextReview} <= ${Date.now()}`)
   console.log(`  · due cards: ${due}`)

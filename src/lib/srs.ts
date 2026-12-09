@@ -14,6 +14,16 @@ export type SrsCard = {
 
 export type Grade = 0 | 3 | 4 | 5 // 0=Again, 3=Hard, 4=Good, 5=Easy
 
+/**
+ * Safety rails the pure SM-2 formula lacks. Without a ceiling, Easy grades
+ * raise EF ~0.1 each time and multiply the interval super-exponentially; by
+ * roughly the 16th consecutive Easy the interval overflows Date and the
+ * NOT NULL nextReview upsert throws, permanently stranding the card.
+ */
+export const MAX_INTERVAL_DAYS = 36_500 // 100 years
+export const MAX_EASE_FACTOR = 3.0
+export const MIN_EASE_FACTOR = 1.3
+
 export const GRADE_LABELS: Record<Grade, string> = {
   0: 'Again',
   3: 'Hard',
@@ -43,7 +53,10 @@ export function calculateSm2(card: SrsCard, quality: Grade): SrsCard {
     } else if (updatedCard.repetitions === 1) {
       updatedCard.interval = 6
     } else {
-      updatedCard.interval = Math.max(1, Math.round(updatedCard.interval * updatedCard.easeFactor))
+      updatedCard.interval = Math.min(
+        MAX_INTERVAL_DAYS,
+        Math.max(1, Math.round(updatedCard.interval * updatedCard.easeFactor))
+      )
     }
     updatedCard.repetitions += 1
 
@@ -62,7 +75,10 @@ export function calculateSm2(card: SrsCard, quality: Grade): SrsCard {
   // Update Ease Factor (SM-2 formula)
   const q = quality
   const efDelta = 0.1 - (5 - q) * (0.08 + (5 - q) * 0.02)
-  updatedCard.easeFactor = Math.max(1.3, updatedCard.easeFactor + efDelta)
+  updatedCard.easeFactor = Math.min(
+    MAX_EASE_FACTOR,
+    Math.max(MIN_EASE_FACTOR, updatedCard.easeFactor + efDelta)
+  )
 
   // Update Stats
   updatedCard.totalReviews += 1
@@ -70,10 +86,11 @@ export function calculateSm2(card: SrsCard, quality: Grade): SrsCard {
     updatedCard.correctReviews += 1
   }
 
-  // Schedule next review
+  // Schedule next review. Guard the Date anyway: a legacy row may already hold
+  // an interval from before the cap was introduced.
   const next = new Date()
   next.setDate(next.getDate() + updatedCard.interval)
-  updatedCard.nextReview = next
+  updatedCard.nextReview = Number.isFinite(next.getTime()) ? next : new Date(Date.now() + 86_400_000)
 
   return updatedCard
 }

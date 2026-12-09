@@ -25,7 +25,7 @@ import { celebrate } from '@/components/feedback/confetti'
 import { toast } from 'sonner'
 import { listItem, stagger, useMotionSafe } from '@/lib/motion'
 import { cn } from '@/lib/utils'
-import { isTypingTarget } from '@/hooks/use-shortcuts'
+import { isActivationTarget, isTypingTarget } from '@/hooks/use-shortcuts'
 
 function greeting() {
   const h = new Date().getHours()
@@ -42,6 +42,8 @@ export function TodayView() {
   const [resume] = useState<ResumeState | null>(() => getResume())
   const navigate = useAppStore((s) => s.navigate)
   const setDictationDeckId = useAppStore((s) => s.setDictationDeckId)
+  const setStudyDeckId = useAppStore((s) => s.setStudyDeckId)
+  const setStudyCategory = useAppStore((s) => s.setStudyCategory)
   const { v, t } = useMotionSafe()
 
   const load = useCallback(async () => {
@@ -131,21 +133,39 @@ export function TodayView() {
   const startMission = useCallback(() => {
     playSound('tap')
     buzz('light')
+    // The mission counts are global; a stale category scope would make the
+    // destination queue contradict the mission ("Review 115" → nothing due).
+    setStudyCategory(null)
     if (resume && resume.view !== mission.view) clearResume()
     navigate(mission.view)
-  }, [mission.view, navigate, resume])
+  }, [mission.view, navigate, resume, setStudyCategory])
 
   const goResume = useCallback(() => {
     if (!resume) return
     playSound('tap')
+    if (resume.view === 'deck' && resume.deckId) {
+      // Deck study lives inside the deck detail view; navigating to the bare
+      // Deck picker used to lose the resumed deck entirely.
+      setStudyDeckId(resume.deckId)
+      navigate('library-deck', { deckId: resume.deckId })
+      return
+    }
+    // A category-scoped Learn/Review session must restore that scope, or the
+    // saved index would be validated against a different queue.
+    if ((resume.view === 'learn' || resume.view === 'review') && resume.scope) {
+      setStudyCategory({ id: resume.scope, name: resume.scopeName ?? 'Category' })
+    } else if (resume.view === 'learn' || resume.view === 'review') {
+      setStudyCategory(null)
+    }
     navigate(resume.view)
-  }, [navigate, resume])
+  }, [navigate, resume, setStudyCategory, setStudyDeckId])
 
   useEffect(() => {
     if (loading || !stats) return
 
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return
+      if (isActivationTarget(e.target) && (e.key === ' ' || e.key === 'Enter')) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
 
       if (e.key === ' ' || e.key === 'Enter') {
@@ -280,26 +300,26 @@ export function TodayView() {
             </motion.div>
           ) : null}
 
-          {/* Quick Practice Docks */}
+          {/* Quick Practice Docks — always visible so mobile/new users can
+              reach Coach, Dictation and Deck without the sidebar. */}
           {stats.totalReviews === 0 ? (
             <motion.div variants={v(listItem)} transition={t()}>
               <EmptyState
                 icon={Sparkles}
                 title="Your first lesson takes five minutes"
-                hint="Pick five words, recall them, spell them. Come back tomorrow and they will still be here."
-                actionLabel="Learn 5 words"
+                hint="Pick a few words, recall them, spell them. Come back tomorrow and they will still be here."
+                actionLabel="Start learning"
                 onAction={() => navigate('learn')}
               />
             </motion.div>
-          ) : (
-            <motion.section variants={v(listItem)} transition={t()} className="grid gap-2.5 sm:grid-cols-2">
-              <QuietLink icon={Ear} label="Dictation" hint="Hear it, type it" onClick={() => { setDictationDeckId(null); navigate('dictation') }} />
-              <QuietLink icon={Layers} label="Study deck" hint="Recall → listen → spell, by deck" onClick={() => navigate('deck')} />
-              <QuietLink icon={BookOpen} label="Dictionary" hint="Search & explore words" onClick={() => navigate('library', { libraryTab: 'dictionary' })} />
-              <QuietLink icon={Trophy} label="Progress" hint={`${stats.masteredCount} words mastered`} onClick={() => navigate('progress')} />
-              <QuietLink icon={MessageCircle} label="AI Coach" hint="Fix mistakes, speak" onClick={() => navigate('coach')} />
-            </motion.section>
-          )}
+          ) : null}
+          <motion.section variants={v(listItem)} transition={t()} className="grid gap-2.5 sm:grid-cols-2">
+            <QuietLink icon={Ear} label="Dictation" hint="Hear it, type it" onClick={() => { setDictationDeckId(null); navigate('dictation') }} />
+            <QuietLink icon={Layers} label="Study deck" hint="Recall → listen → spell, by deck" onClick={() => navigate('deck')} />
+            <QuietLink icon={BookOpen} label="Dictionary" hint="Search & explore words" onClick={() => navigate('library', { libraryTab: 'dictionary' })} />
+            <QuietLink icon={Trophy} label="Progress" hint={`${stats.masteredCount} words mastered`} onClick={() => navigate('progress')} />
+            <QuietLink icon={MessageCircle} label="AI Coach" hint="Fix mistakes, speak" onClick={() => navigate('coach')} />
+          </motion.section>
         </div>
 
         {/* Right Column: Level Momentum + Daily Challenge + Streak Shield */}
@@ -387,7 +407,7 @@ export function TodayView() {
                   <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
                   <div className="min-w-0">
                     <div className="text-sm font-medium">Streak shield available</div>
-                    <p className="text-xs text-muted-foreground">Protect your {stats.streak}-day streak.</p>
+                    <p className="text-xs text-muted-foreground">Protect your {stats.storedStreak}-day streak.</p>
                   </div>
                 </div>
                 <Button size="sm" variant="soft" onClick={repairStreak} className="shrink-0 rounded-xl shadow-neu-sm active:shadow-neu-pressed">

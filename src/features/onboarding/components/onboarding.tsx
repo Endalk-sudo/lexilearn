@@ -93,7 +93,7 @@ export function Onboarding() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
-  async function finish() {
+  async function finish(saveGoal = true) {
     try {
       localStorage.setItem(KEY, '1')
       localStorage.setItem(KEY_V2, '1')
@@ -101,10 +101,12 @@ export function Onboarding() {
     } catch {
       /* storage unavailable */
     }
-    try {
-      await api.updateSettings({ dailyGoal: goal })
-    } catch {
-      /* offline - the goal can be set later in Settings */
+    if (saveGoal) {
+      try {
+        await api.updateSettings({ dailyGoal: goal })
+      } catch {
+        /* offline - the goal can be set later in Settings */
+      }
     }
     playSound('levelup')
     setOpen(false)
@@ -205,7 +207,7 @@ export function Onboarding() {
                 <motion.button
                   variants={v(listItem)}
                   type="button"
-                  onClick={() => void finish()}
+                  onClick={() => void finish(false)}
                   className="mt-3 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                 >
                   Skip the tour

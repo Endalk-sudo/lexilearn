@@ -44,6 +44,17 @@ export function addDays(date: Date, days: number): Date {
   return d
 }
 
+/**
+ * Whole calendar days from `from` to `to` (positive when `to` is later).
+ * Uses the UTC representation of each local calendar date, so DST transitions
+ * (23h/25h days) cannot produce 0 or 2-day gaps.
+ */
+export function daysBetween(from: Date, to: Date): number {
+  const a = Date.UTC(from.getFullYear(), from.getMonth(), from.getDate())
+  const b = Date.UTC(to.getFullYear(), to.getMonth(), to.getDate())
+  return Math.round((b - a) / 86_400_000)
+}
+
 /** Inclusive list of day keys between two dates. */
 export function dayKeysBetween(from: Date, to: Date): string[] {
   const keys: string[] = []

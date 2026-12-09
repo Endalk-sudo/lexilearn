@@ -94,6 +94,8 @@ export type StudyCategory = { id: string; name: string } | null
 
 type AppState = RouteState & {
   coachTab: CoachTab
+  /** One-shot: a branch picked in Coach Lab that Mentor should open. */
+  coachBranchId: string | null
   dictationDeckId: string | null
   /** One-shot: the deck the user tapped "Study" on — DeckDetailView enters study mode from it. */
   studyDeckId: string | null
@@ -104,6 +106,9 @@ type AppState = RouteState & {
   shortcutsOpen: boolean
   accentHue: number
   autoSpeak: boolean
+  /** Pronunciation preferences, loaded from server settings at boot. */
+  ttsVoice: string
+  ttsRate: number
   /** Study text scale — global preference applied to Learn/Review/Dictation. */
   studyText: 'comfortable' | 'large' | 'largest'
   /** Focus mode: dims surrounding chrome and widens the study column. */
@@ -114,6 +119,7 @@ type AppState = RouteState & {
   setLibraryTab: (tab: LibraryTab) => void
   setProgressTab: (tab: ProgressTab) => void
   setCoachTab: (tab: CoachTab) => void
+  setCoachBranchId: (coachBranchId: string | null) => void
   setDictationDeckId: (dictationDeckId: string | null) => void
   setStudyDeckId: (studyDeckId: string | null) => void
   setStudyCategory: (studyCategory: StudyCategory) => void
@@ -122,6 +128,8 @@ type AppState = RouteState & {
   setShortcutsOpen: (open: boolean) => void
   setAccentHue: (hue: number) => void
   setAutoSpeak: (autoSpeak: boolean) => void
+  setTtsVoice: (ttsVoice: string) => void
+  setTtsRate: (ttsRate: number) => void
   setStudyText: (studyText: 'comfortable' | 'large' | 'largest') => void
   setFocusMode: (focusMode: boolean) => void
   setSidebarCollapsed: (collapsed: boolean) => void
@@ -134,6 +142,7 @@ export const useAppStore = create<AppState>((set) => ({
   libraryTab: 'decks',
   progressTab: 'overview',
   coachTab: 'coach',
+  coachBranchId: null,
   dictationDeckId: null,
   studyDeckId: null,
   studyCategory: null,
@@ -142,6 +151,8 @@ export const useAppStore = create<AppState>((set) => ({
   shortcutsOpen: false,
   accentHue: 259,
   autoSpeak: false,
+  ttsVoice: '',
+  ttsRate: 1,
   studyText: 'comfortable',
   focusMode: false,
   sidebarCollapsed: false,
@@ -163,6 +174,7 @@ export const useAppStore = create<AppState>((set) => ({
   setLibraryTab: (libraryTab) => set({ libraryTab }),
   setProgressTab: (progressTab) => set({ progressTab }),
   setCoachTab: (coachTab) => set({ coachTab }),
+  setCoachBranchId: (coachBranchId) => set({ coachBranchId }),
   setDictationDeckId: (dictationDeckId) => set({ dictationDeckId }),
   setStudyDeckId: (studyDeckId) => set({ studyDeckId }),
   setStudyCategory: (studyCategory) => set({ studyCategory }),
@@ -183,6 +195,8 @@ export const useAppStore = create<AppState>((set) => ({
     }
     set({ autoSpeak })
   },
+  setTtsVoice: (ttsVoice) => set({ ttsVoice }),
+  setTtsRate: (ttsRate) => set({ ttsRate }),
   setStudyText: (studyText) => {
     if (typeof window !== 'undefined') {
       localStorage.setItem('lexilearn-study-text', studyText)

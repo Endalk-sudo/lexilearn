@@ -9,6 +9,10 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Upload, Plus } from 'lucide-react'
 import { toast } from 'sonner'
+import { errorMessage } from '@/lib/utils'
+
+/** Mirrors MAX_BULK_WORDS in the API route. */
+const MAX_IMPORT_WORDS = 1000
 
 type Props = {
   deckId: string
@@ -60,6 +64,10 @@ export function BulkAddWordsDialog({ deckId, deckName, open, onOpenChange, onImp
       toast.error('No valid words found in CSV.')
       return
     }
+    if (parsed.length > MAX_IMPORT_WORDS) {
+      toast.error(`Import at most ${MAX_IMPORT_WORDS} words at a time (${parsed.length} parsed).`)
+      return
+    }
     setImporting(true)
     try {
       const words = parsed.map((w) => ({ ...w, categories: splitCategoryNames(w.categories) }))
@@ -72,8 +80,8 @@ export function BulkAddWordsDialog({ deckId, deckName, open, onOpenChange, onImp
       setCsv('')
       onOpenChange(false)
       onImported()
-    } catch {
-      toast.error('Failed to import words')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Failed to import words'))
     } finally {
       setImporting(false)
     }
@@ -154,6 +162,13 @@ export function BulkAddWordsDialog({ deckId, deckName, open, onOpenChange, onImp
                         </td>
                       </tr>
                     )}
+                    {parsed.length > MAX_IMPORT_WORDS && (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-2 text-center font-medium text-destructive">
+                          Too many rows — split this into imports of {MAX_IMPORT_WORDS} or fewer.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -161,8 +176,8 @@ export function BulkAddWordsDialog({ deckId, deckName, open, onOpenChange, onImp
           )}
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button onClick={handleImport} disabled={importing || parsed.length === 0}>
+          <Button variant="outline" onClick={() => handleOpenChange(false)}>Cancel</Button>
+          <Button onClick={handleImport} disabled={importing || parsed.length === 0 || parsed.length > MAX_IMPORT_WORDS}>
             <Plus className="h-4 w-4 mr-1.5" />
             {importing ? 'Importing…' : `Import ${parsed.length} word${parsed.length === 1 ? '' : 's'}`}
           </Button>

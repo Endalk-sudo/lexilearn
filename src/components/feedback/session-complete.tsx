@@ -9,7 +9,7 @@ import { buzz, playSound } from '@/lib/feel'
 import { cn } from '@/lib/utils'
 import { listItem, popIn, stagger, useMotionSafe } from '@/lib/motion'
 import { useCountUp } from '@/hooks/use-count-up'
-import { isTypingTarget } from '@/hooks/use-shortcuts'
+import { isActivationTarget, isTypingTarget } from '@/hooks/use-shortcuts'
 
 export function SessionComplete({
   title,
@@ -59,6 +59,7 @@ export function SessionComplete({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return
+      if (isActivationTarget(e.target) && (e.key === ' ' || e.key === 'Enter')) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
       // A modal stacked on top of the completion screen owns these keys.
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return

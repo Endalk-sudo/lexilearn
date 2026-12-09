@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect, useSyncExternalStore } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { WifiOff } from 'lucide-react'
+import { flushQueuedReviews } from '@/lib/api'
 
 function subscribeOnline(cb: () => void) {
   window.addEventListener('online', cb)
@@ -19,6 +20,15 @@ function subscribeOnline(cb: () => void) {
  * keeps working.
  */
 export function ServiceWorkerRegistrar() {
+  // Replay answers captured while the local server was unreachable. Runs in
+  // dev and production, and again whenever the browser regains network.
+  useEffect(() => {
+    void flushQueuedReviews()
+    const onOnline = () => { void flushQueuedReviews() }
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [])
+
   useEffect(() => {
     if (process.env.NODE_ENV !== 'production') return
     if (!('serviceWorker' in navigator)) return
@@ -43,7 +53,26 @@ function readOnline() {
  */
 export function OfflineBanner() {
   const online = useSyncExternalStore(subscribeOnline, readOnline, () => true)
-  if (online) return null
+  // navigator.onLine only reports the network. The local server can be down
+  // while Wi-Fi is fine, in which case every API call would fail silently.
+  const [serverDown, setServerDown] = useState(false)
+
+  useEffect(() => {
+    let live = true
+    const check = () => {
+      fetch('/health', { cache: 'no-store' })
+        .then((r) => { if (live) setServerDown(!r.ok) })
+        .catch(() => { if (live) setServerDown(true) })
+    }
+    check()
+    const id = window.setInterval(check, 20_000)
+    return () => {
+      live = false
+      window.clearInterval(id)
+    }
+  }, [])
+
+  if (online && !serverDown) return null
   return (
     <div
       role="status"
@@ -51,7 +80,9 @@ export function OfflineBanner() {
       className="flex items-center justify-center gap-2 bg-warning-soft px-4 py-1.5 text-center text-xs font-medium text-foreground"
     >
       <WifiOff className="h-3.5 w-3.5 shrink-0 text-warning" aria-hidden="true" />
-      Offline — your words and streak are safe on this device. Everything except AI generation still works.
+      {online
+        ? 'Local server not reachable — browsing works from cache, but answers cannot be saved until it is running.'
+        : 'Offline — your words and streak are safe on this device. Everything except AI generation still works.'}
     </div>
   )
 }

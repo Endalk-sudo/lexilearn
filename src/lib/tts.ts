@@ -1,5 +1,7 @@
 'use client'
 
+import { useAppStore } from '@/lib/store'
+
 type SpeakOpts = {
   voice?: string
   rate?: number
@@ -93,4 +95,14 @@ export function speak(text: string, opts: SpeakOpts = {}): boolean {
 
 export function stopSpeaking(): void {
   if (isSpeechSupported()) window.speechSynthesis.cancel()
+}
+
+/**
+ * Speak with the saved voice/rate. One place to read the preferences so
+ * Dictionary, Search, Mentor and Dictation match Learn/Review.
+ */
+export function speakWithPrefs(text: string, opts: SpeakOpts = {}): boolean {
+  const voice = opts.voice ?? useAppStore.getState().ttsVoice
+  const rate = opts.rate ?? useAppStore.getState().ttsRate
+  return speak(text, { ...opts, voice, rate })
 }

@@ -3,14 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft, BookOpen, BrainCircuit, CornerDownLeft, Ear, GraduationCap,
-  Layers, Plus, Search, Sparkles, TrendingUp, Volume2,
+  Layers, Search, Sparkles, TrendingUp, Volume2,
 } from 'lucide-react'
 import { api, type WordDTO } from '@/lib/api'
 import { useAppStore, type LibraryTab, type ViewName } from '@/lib/store'
 import { WordCard } from '@/components/word-card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { speak } from '@/lib/tts'
+import { speakWithPrefs } from '@/lib/tts'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { playSound } from '@/lib/feel'
@@ -116,7 +116,7 @@ export function SearchPalette({ open, onClose }: { open: boolean; onClose: () =>
   }, [trimmed])
 
   const hear = useCallback((word: WordDTO) => {
-    if (!speak(word.word)) toast.error('Pronunciation is unavailable in this browser.')
+    if (!speakWithPrefs(word.word)) toast.error('Pronunciation is unavailable in this browser.')
   }, [])
 
   const openWord = useCallback(
@@ -235,7 +235,7 @@ export function SearchPalette({ open, onClose }: { open: boolean; onClose: () =>
         <div id="palette-results" className="min-h-40 flex-1 overflow-y-auto overscroll-contain p-3 pt-2">
           {selected ? (
             <div className="p-1">
-              <WordCard word={selected} autoSpeak={false} />
+              <WordCard word={selected} />
             </div>
           ) : showQuick ? (
             <div className="space-y-3">
@@ -308,7 +308,7 @@ export function SearchPalette({ open, onClose }: { open: boolean; onClose: () =>
                   onClose()
                 }}
               >
-                <Plus className="h-3.5 w-3.5" /> Add it to a deck
+                <BookOpen className="h-3.5 w-3.5" /> Open dictionary
               </Button>
             </div>
           ) : (

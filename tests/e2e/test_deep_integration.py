@@ -166,10 +166,17 @@ with sync_playwright() as p:
         rec("E-dictation", "session input", True, "SKIPPED: start disabled — no TTS in headless Chromium")
 
     # ---------- Phase F: Library ----------
+    # Bundled CEFR decks are read-only (PRD F-007), so CRUD/import must run on a
+    # custom deck. Create one through the API, then drive the real UI.
+    custom_deck = post(pg, "createDeck", {
+        "name": "E2E Custom Deck",
+        "description": "created by the deep integration suite",
+        "words": [{"word": "e2e-anchor-word", "definition": "anchor definition"}],
+    })
     nav("#/library")
     t = pg.locator("main").inner_text()
     rec("F-library", "renders", "LIBRARY" in t.upper() or "deck" in t.lower(), t[:100])
-    deck = pg.locator("main").get_by_role("button").filter(has_text=re.compile("common|toefl|ielts|gre|academic|headwords|sixth|cefr", re.I)).first
+    deck = pg.locator("main").get_by_role("button").filter(has_text=re.compile("E2E Custom Deck", re.I)).first
     if deck.count() > 0:
         deck.click(); pg.wait_for_timeout(1400)
         td = pg.locator("main").inner_text()
@@ -191,7 +198,7 @@ with sync_playwright() as p:
     # CSV bulk import — the "Import" action only exists on a deck detail page,
     # so open the deck first, then import a pasted list.
     nav("#/library", 1400)
-    deck2 = pg.locator("main").get_by_role("button").filter(has_text=re.compile("common|toefl|ielts|gre|academic|headwords|sixth|cefr", re.I)).first
+    deck2 = pg.locator("main").get_by_role("button").filter(has_text=re.compile("E2E Custom Deck", re.I)).first
     if deck2.count() > 0:
         deck2.click(); pg.wait_for_timeout(1400)
     bulk = pg.get_by_role("button", name=re.compile("^import$", re.I))

@@ -1,9 +1,11 @@
 import { z } from 'zod'
 import { db } from '@/lib/db'
-import { mentorProfile, mentorProject, mentorSkillMastery, mentorErrorCard, mentorKnowledge, mentorBranch, mentorNode, mentorAttempt, mentorFeedback, mentorTurn, mentorWeeklyReport, pronunciationAttempt, naturalnessAttempt, appStat, reviewLog } from '@/db/schema'
-import { eq, lte, asc, desc, gte, sql } from 'drizzle-orm'
+import { mentorProfile, mentorProject, mentorSkillMastery, mentorErrorCard, mentorKnowledge, mentorBranch, mentorNode, mentorAttempt, mentorFeedback, mentorTurn, mentorWeeklyReport, pronunciationAttempt, naturalnessAttempt, reviewLog } from '@/db/schema'
+import { eq, and, lte, asc, desc, gte, sql } from 'drizzle-orm'
 import { ollamaChat, ollamaEmbed, MENTOR_SYSTEM } from '@/features/coach/server/ollama'
 import { dayKey } from '@/lib/date'
+import { GRADE_XP } from '@/lib/srs'
+import { addXpTx, touchStreakTx } from '@/server/stats'
 
 // Model output is untrusted input: bound every string and array before it is
 // persisted. A long-winded (or manipulated) response must not be able to grow
@@ -100,6 +102,11 @@ function jsonSchema(schema: z.ZodType) {
   : { type:'object', required:['action','level','text'], properties:{ action:{type:'string'}, level:{type:'integer'}, text:{type:'string'} } }
 }
 
+function parseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback
+  try { return JSON.parse(raw) as T } catch { return fallback }
+}
+
 function cleanJson(text: string) {
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/i)?.[1]
   const raw = fenced || text
@@ -152,7 +159,7 @@ export async function retrieveKnowledge(query: string, tag?: string, limit = 4) 
   if (!chunks.length) return []
   try {
     const [q] = await ollamaEmbed(query)
-    const scored = chunks.map(c => ({ ...c, score: c.embedding ? cosine(q, JSON.parse(c.embedding)) : 0 })).sort((a,b)=>b.score-a.score)
+    const scored = chunks.map(c => ({ ...c, score: c.embedding ? cosine(q, parseJson<number[]>(c.embedding, [])) : 0 })).sort((a,b)=>b.score-a.score)
     return scored.slice(0, limit)
   } catch {
     return chunks.slice(0, limit).map(c => ({ ...c, score: 0 }))
@@ -161,7 +168,11 @@ export async function retrieveKnowledge(query: string, tag?: string, limit = 4) 
 
 export async function ensureMentorSeed() {
   const profile = await db.select().from(mentorProfile).where(eq(mentorProfile.id, 1)).get()
-  if (!profile) await db.insert(mentorProfile).values({ id: 1, goals: JSON.stringify(['Improve English accuracy and fluency']), preferences: JSON.stringify({ tone:'direct', variant:'international' }), notes:'' })
+  if (!profile) {
+    await db.insert(mentorProfile)
+      .values({ id: 1, goals: JSON.stringify(['Improve English accuracy and fluency']), preferences: JSON.stringify({ tone:'direct', variant:'international' }), notes:'' })
+      .onConflictDoNothing()
+  }
   const count = await db.$count(mentorKnowledge)
   if (count > 0) return
   const rules = [
@@ -231,15 +242,12 @@ Rules: one question only; do not reveal the answer; target 1-2 skills; aim for ~
   return node
 }
 
-async function getStatLocal(key:string, fallback=''){ const row=await db.select().from(appStat).where(eq(appStat.key, key)).get(); return row?.value ?? fallback }
-async function setStatLocal(key:string, value:string){ await db.insert(appStat).values({ key, value }).onConflictDoUpdate({ target: appStat.key, set: { value } }) }
-
 export async function evaluateAttempt(attemptId: string) {
   const attempt = await db.query.mentorAttempt.findFirst({ where: eq(mentorAttempt.id, attemptId), with: { node: true, branch: true } })
   if (!attempt) throw new Error('Attempt not found')
   await ensureMentorSeed()
-  const patterns = JSON.parse(attempt.node.expectedPatterns || '[]')
-  const tags = JSON.parse(attempt.node.targetTags || '[]')
+  const patterns = parseJson<string[]>(attempt.node.expectedPatterns, [])
+  const tags = parseJson<string[]>(attempt.node.targetTags, [])
   const rules = await retrieveKnowledge(`${tags.join(', ')} ${attempt.answer}`, tags[0], 3)
   let diagnosis: z.infer<typeof DiagnosisSchema>
   let feedback: z.infer<typeof FeedbackSchema>
@@ -256,17 +264,13 @@ export async function evaluateAttempt(attemptId: string) {
   const scoreValues = Object.values(feedback.scores) as number[]
   const score = scoreValues.reduce((a,b)=>a+b,0) / Math.max(1, scoreValues.length)
   const mentorGrade = score >= 0.88 ? 5 : score >= 0.72 ? 4 : score >= 0.5 ? 3 : 0
-  const xpGain = mentorGrade === 5 ? 10 : mentorGrade === 4 ? 7 : mentorGrade === 3 ? 4 : 1
-  const currentXp = parseInt(await getStatLocal('totalXp', '0'), 10) || 0
-  await setStatLocal('totalXp', String(currentXp + xpGain))
-  const today = dayKey(new Date())
-  const lastSession = await getStatLocal('lastSessionDate', '')
-  if (lastSession !== today) {
-    let streak = parseInt(await getStatLocal('streak', '0'),10) || 0
-    if (!lastSession) streak = 1
-    else { const diff=Math.round((new Date(today+'T00:00:00').getTime()-new Date(lastSession+'T00:00:00').getTime())/86400000); streak = diff===1 ? streak+1 : 1 }
-    await setStatLocal('streak', String(streak)); await setStatLocal('lastSessionDate', today)
-  }
+  // Same XP table and the same atomic streak helper as graded reviews, so a
+  // Mentor answer cannot pay differently or leave longestStreak behind.
+  const xpGain = GRADE_XP[mentorGrade]
+  db.transaction((tx) => {
+    touchStreakTx(tx)
+    addXpTx(tx, xpGain)
+  })
   for (const tag of tags.length ? tags : Object.keys(feedback.mastery_delta)) {
     const delta = feedback.mastery_delta[tag] ?? (score >= 0.75 ? 0.05 : -0.03)
     const existing = await db.select().from(mentorSkillMastery).where(eq(mentorSkillMastery.tag, tag)).get()
@@ -283,7 +287,19 @@ export async function evaluateAttempt(attemptId: string) {
     })
   }
   for (const c of feedback.corrections.slice(0, 5)) {
-    await db.insert(mentorErrorCard).values({ tag: tags[0] || c.type, errorType: c.type, wrong: c.wrong, right: c.right, context: attempt.node.prompt, dueAt: new Date(Date.now() + 86400000) })
+    const tag = tags[0] || c.type
+    // Dedupe repeated corrections instead of growing an unbounded list, and
+    // surface them immediately (the old +1 day delay hid fresh mistakes).
+    const existing = await db.select().from(mentorErrorCard)
+      .where(and(eq(mentorErrorCard.tag, tag), eq(mentorErrorCard.wrong, c.wrong), eq(mentorErrorCard.right, c.right)))
+      .get()
+    if (existing) {
+      await db.update(mentorErrorCard)
+        .set({ context: attempt.node.prompt, dueAt: new Date(), lapses: existing.lapses + 1, updatedAt: new Date() })
+        .where(eq(mentorErrorCard.id, existing.id))
+    } else {
+      await db.insert(mentorErrorCard).values({ tag, errorType: c.type, wrong: c.wrong, right: c.right, context: attempt.node.prompt, dueAt: new Date() })
+    }
   }
   await db.insert(mentorTurn).values({ branchId: attempt.branchId, nodeId: attempt.nodeId, role: 'learner', content: attempt.answer, meta: JSON.stringify({ attemptId }) })
   await db.insert(mentorTurn).values({ branchId: attempt.branchId, nodeId: attempt.nodeId, role: 'mentor', content: feedback.explanation, meta: JSON.stringify({ action: 'feedback', attemptId }) })
@@ -316,7 +332,7 @@ export type WeeklyReport = {
   action_plan: string[]
 }
 
-export async function buildWeeklyCoachReport(): Promise<{ report: WeeklyReport; cached: boolean; weekKey: string }> {
+export async function buildWeeklyCoachReport(force = false): Promise<{ report: WeeklyReport; cached: boolean; weekKey: string }> {
   await ensureMentorSeed()
   const now = new Date()
   const monday = new Date(now)
@@ -325,12 +341,12 @@ export async function buildWeeklyCoachReport(): Promise<{ report: WeeklyReport; 
   monday.setHours(0,0,0,0)
   const weekKey = dayKey(monday)
   const cached = await db.select().from(mentorWeeklyReport).where(eq(mentorWeeklyReport.weekKey, weekKey)).get()
-  if (cached) {
+  if (cached && !force) {
     return { cached: true, weekKey, report: {
       summary: cached.summary,
-      strengths: JSON.parse(cached.strengths || '[]'), weaknesses: JSON.parse(cached.weaknesses || '[]'),
-      top_errors: JSON.parse(cached.topErrors || '[]'), confidence: JSON.parse(cached.confidence || '{}'),
-      next_focus: JSON.parse(cached.nextFocus || '[]'), action_plan: JSON.parse(cached.actionPlan || '[]')
+      strengths: parseJson(cached.strengths, []), weaknesses: parseJson(cached.weaknesses, []),
+      top_errors: parseJson(cached.topErrors, []), confidence: parseJson<{ average: number; calibration: string }>(cached.confidence, { average: 0, calibration: '' }),
+      next_focus: parseJson(cached.nextFocus, []), action_plan: parseJson(cached.actionPlan, [])
     } }
   }
   const since = new Date(monday)
@@ -362,6 +378,18 @@ export async function buildWeeklyCoachReport(): Promise<{ report: WeeklyReport; 
     }
   }
   await db.insert(mentorWeeklyReport).values({ weekKey, summary:report.summary, strengths:JSON.stringify(report.strengths), weaknesses:JSON.stringify(report.weaknesses), topErrors:JSON.stringify(report.top_errors), confidence:JSON.stringify(report.confidence), nextFocus:JSON.stringify(report.next_focus), actionPlan:JSON.stringify(report.action_plan) })
+    .onConflictDoUpdate({
+      target: mentorWeeklyReport.weekKey,
+      set: {
+        summary: report.summary,
+        strengths: JSON.stringify(report.strengths),
+        weaknesses: JSON.stringify(report.weaknesses),
+        topErrors: JSON.stringify(report.top_errors),
+        confidence: JSON.stringify(report.confidence),
+        nextFocus: JSON.stringify(report.next_focus),
+        actionPlan: JSON.stringify(report.action_plan),
+      },
+    })
   return { cached:false, weekKey, report }
 }
 

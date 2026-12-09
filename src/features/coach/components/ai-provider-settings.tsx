@@ -152,8 +152,8 @@ export function AiProviderSettingsForm({ onSaved, compact = false }: AiProviderS
       toast.success('AI Mentor preferences saved!')
       onSaved?.()
       await loadSettings()
-    } catch {
-      toast.error('Could not save AI preferences')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not save AI preferences'))
     } finally {
       setSaving(false)
     }

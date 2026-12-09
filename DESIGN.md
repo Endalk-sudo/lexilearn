@@ -1,6 +1,6 @@
 # LexiLearn — Product & Interface Design Specification (`DESIGN.md`)
 
-**Product Version:** 0.4.1
+**Product Version:** 0.4.2
 **Design Philosophy:** "Quiet Focus" · Tactile Neumorphism (Soft UI) · Local-First Ergonomics  
 **Last Updated:** October 2026  
 

@@ -19,11 +19,11 @@ import { Checkmark } from '@/components/feedback/checkmark'
 import { XpPopLayer, popXpFromElement, useXpPops } from '@/components/feedback/xp-pop'
 import { speak } from '@/lib/tts'
 import { buzz, playSound } from '@/lib/feel'
-import { resumeIndexFor, saveResume } from '@/lib/resume'
-import { GRADE_XP } from '@/lib/srs'
+import { clearResume, saveResume } from '@/lib/resume'
+import { GRADE_XP, type Grade } from '@/lib/srs'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
-import { isTypingTarget } from '@/hooks/use-shortcuts'
+import { isActivationTarget, isTypingTarget } from '@/hooks/use-shortcuts'
 import { gradeEnter, gradeExit, listItem, stagger, useMotionSafe } from '@/lib/motion'
 
 type Stage = 'recall' | 'meaning' | 'spell' | 'result'
@@ -53,6 +53,7 @@ export function LearnView({
   const [stage, setStage] = useState<Stage>('recall')
   const [spelling, setSpelling] = useState('')
   const [attempts, setAttempts] = useState(0)
+  const [hintLevel, setHintLevel] = useState(0)
   const [wasCorrect, setWasCorrect] = useState(false)
   const [shakeKey, setShakeKey] = useState(0)
   const [ttsVoice, setTtsVoice] = useState('')
@@ -76,21 +77,45 @@ export function LearnView({
   const { v, t, reduce } = useMotionSafe()
   const primaryRef = useRef<HTMLButtonElement>(null)
   const lastSpokenWordIdRef = useRef<string | null>(null)
+  // In-flight review writes. Awaited before reading end-of-session stats and
+  // before fetching the next deck batch, so neither can race the server.
+  const pendingSubmits = useRef<Promise<unknown>[]>([])
 
   const studyCategoryRef = useRef(studyCategory)
   useEffect(() => {
     studyCategoryRef.current = studyCategory
   }, [studyCategory])
 
+  /**
+   * A deck-study pass should cover as much of the deck as the API will return
+   * in one batch (100 due + 100 new). The old 50+10 window meant a 1,300-word
+   * deck only ever drilled the same 60 words on every endless pass.
+   */
+  const fetchDeckQueue = useCallback(async () => {
+    const [due, fresh] = await Promise.all([
+      api.getReviewableCards(deckId, 100),
+      api.getNewCards(deckId, 100),
+    ])
+    const base = [...due, ...fresh]
+    // A deck whose cards are all scheduled for tomorrow has no due/new rows.
+    // Endless deck study must still be available, so top up with any words in
+    // the deck (shuffled by the server).
+    if (base.length < 20) {
+      const extra = await api.getPracticeWords(deckId, 100)
+      const seen = new Set(base.map((c) => c.word.id))
+      for (const w of extra) {
+        if (!seen.has(w.id)) base.push({ word: w, srs: null })
+      }
+    }
+    return base
+  }, [deckId])
+
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const [list, settings, stats] = mode === 'deck'
         ? await Promise.all([
-            Promise.all([
-              api.getReviewableCards(deckId, 50),
-              api.getNewCards(deckId, 10),
-            ]).then(([a, b]) => [...a, ...b]),
+            fetchDeckQueue(),
             api.getSettings(),
             api.getDashboardStats(),
           ])
@@ -104,11 +129,20 @@ export function LearnView({
       setTtsRate(settings.ttsRate)
       setLevelBefore(stats.level.name)
       setStreak(stats.streak)
-      const start = list.length ? resumeIndexFor(mode, list.length, deckId) : 0
+      // Category scope is stored separately from deckId: a saved position in
+      // "past tense" must not drop the learner into a different queue.
+      const categoryScope = mode === 'deck' ? null : studyCategoryRef.current?.id ?? null
+      const resumeDeckId = mode === 'deck' ? deckId : null
+      // Server-derived queue: graded cards are already gone, so resume at the
+      // front rather than at a stale absolute index.
+      const start = 0
       setIdx(start)
       setLoadFailed(false)
       setStage('recall')
       setDone(false)
+      setSpelling('')
+      setAttempts(0)
+      setHintLevel(0)
       setCorrectCount(0)
       setXpEarned(0)
       if (list.length) {
@@ -116,10 +150,14 @@ export function LearnView({
           view: mode,
           label: deckName ?? (mode === 'deck' ? 'Whole library' : 'New words'),
           detail: `${list.length - start} to go`,
-          deckId: mode === 'deck' ? deckId : null,
-          index: start,
+          deckId: resumeDeckId,
+          scope: categoryScope,
+          scopeName: categoryScope ? (studyCategoryRef.current?.name ?? null) : null,
+          index: 0,
           total: list.length,
         })
+      } else {
+        clearResume(mode)
       }
     } catch {
       setLoadFailed(true)
@@ -127,7 +165,7 @@ export function LearnView({
     } finally {
       setLoading(false)
     }
-  }, [mode, deckId, deckName])
+  }, [mode, deckId, deckName, fetchDeckQueue])
 
   useEffect(() => {
     const id = window.setTimeout(() => { void load() }, 0)
@@ -181,14 +219,16 @@ export function LearnView({
     setStage('spell')
     setSpelling('')
     setAttempts(0)
+    setHintLevel(0)
   }, [current, dismissHints])
 
   const finishCard = useCallback(
-    async (correct: boolean) => {
+    async (grade: Grade) => {
       if (!current) return
+      const correct = grade >= 3
       setWasCorrect(correct)
       setStage('result')
-      const gained = correct ? GRADE_XP[5] : GRADE_XP[0]
+      const gained = GRADE_XP[grade]
       setXpEarned((x) => x + gained)
       if (correct) setCorrectCount((c) => c + 1)
       if (correct) {
@@ -199,7 +239,10 @@ export function LearnView({
         buzz('error')
       }
       popXpFromElement(gained, primaryRef.current, pop)
-      void api.submitReview(current.word.id, correct ? 5 : 0, mode).catch(() => {})
+      // The displayed XP and the persisted grade now come from the same value.
+      pendingSubmits.current.push(
+        api.submitReview(current.word.id, grade, mode).catch(() => {})
+      )
     },
     [current, pop, mode]
   )
@@ -214,26 +257,47 @@ export function LearnView({
       buzz('error')
       return
     }
-    void finishCard(correct)
+    // A first-try success is "Good" (not "Easy"), and a success after a miss
+    // is "Hard". Learn used to submit Easy for every correct answer, inflating
+    // intervals/ease and reaching the SRS overflow far too quickly.
+    const grade: Grade = correct ? (attempts === 0 ? 4 : 3) : 0
+    void finishCard(grade)
   }, [attempts, current, finishCard, spelling, stage])
 
   const next = useCallback(async () => {
     const last = idx + 1 >= cards.length
     if (last) {
-      // Deck mode is endless: finishing a pass reshuffles the very same words
-      // and starts over. Accumulated xp/correct/streak are kept so a long grind
-      // still scores. Regular Learn still ends a session on the last card.
+      // Let every answer reach the server first: the stats we read next (and
+      // the next deck batch) must include the reviews just graded.
+      await Promise.allSettled(pendingSubmits.current.splice(0))
+      // Deck mode is endless: at the end of a pass, fetch the deck's next
+      // reviewable/new batch so the whole deck actually gets studied (the old
+      // behaviour reshuffled the same batch forever). When the queue is empty
+      // or unchanged, reshuffle the current cards. Accumulated xp/correct/streak
+      // are kept. Regular Learn still ends a session on the last card.
       if (mode === 'deck' && cards.length > 0) {
-        const reshuffled = [...cards]
-        for (let i = reshuffled.length - 1; i > 0; i--) {
-          const j = Math.floor(Math.random() * (i + 1))
-          ;[reshuffled[i], reshuffled[j]] = [reshuffled[j], reshuffled[i]]
+        let nextCards = cards
+        try {
+          const fresh = await fetchDeckQueue()
+          const currentIds = new Set(cards.map((c) => c.word.id))
+          const hasNew = fresh.some((c) => !currentIds.has(c.word.id))
+          if (fresh.length && hasNew) nextCards = fresh
+        } catch {
+          /* offline: reshuffle what we already have */
         }
-        setCards(reshuffled)
+        if (nextCards === cards) {
+          nextCards = [...cards]
+          for (let i = nextCards.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1))
+            ;[nextCards[i], nextCards[j]] = [nextCards[j], nextCards[i]]
+          }
+        }
+        setCards(nextCards)
         setIdx(0)
         setStage('recall')
         setSpelling('')
         setAttempts(0)
+        setHintLevel(0)
         setWasCorrect(false)
         try {
           const stats = await api.getDashboardStats()
@@ -241,15 +305,16 @@ export function LearnView({
           setStreak(stats.streak)
           setDueAfter(stats.dueCount)
         } catch { /* offline */ }
-        // A fresh shuffle means the old position is meaningless — anchor the
-        // resume slot to the new pass so re-opening resumes at card 1 of it.
+        // A fresh batch makes the old position meaningless — anchor the resume
+        // slot to card 1 of the new pass.
         saveResume({
           view: mode,
           label: deckName ?? 'Whole library',
-          detail: `${cards.length} to go`,
-          deckId: mode === 'deck' ? deckId : null,
+          detail: `${nextCards.length} to go`,
+          deckId,
+          scope: null,
           index: 0,
-          total: cards.length,
+          total: nextCards.length,
         })
         return
       }
@@ -261,6 +326,7 @@ export function LearnView({
       } catch {
         /* offline */
       }
+      clearResume(mode)
       setDone(true)
       return
     }
@@ -269,21 +335,26 @@ export function LearnView({
     setStage('recall')
     setSpelling('')
     setAttempts(0)
+    setHintLevel(0)
     setWasCorrect(false)
     saveResume({
       view: mode,
       label: deckName ?? (mode === 'deck' ? 'Whole library' : 'New words'),
       detail: `${cards.length - nextIdx} to go`,
       deckId: mode === 'deck' ? deckId : null,
-      index: nextIdx,
+      scope: mode === 'deck' ? null : (studyCategoryRef.current?.id ?? null),
+      scopeName: mode === 'deck' ? null : (studyCategoryRef.current?.name ?? null),
+      index: 0,
       total: cards.length,
     })
-  }, [cards, idx, mode, deckName, deckId])
+  }, [cards, idx, mode, deckName, deckId, fetchDeckQueue])
 
   // Keyboard navigation & study shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const typing = isTypingTarget(e.target)
+      // Let a focused button/link handle Space/Enter itself.
+      if (isActivationTarget(e.target) && (e.key === ' ' || e.key === 'Enter')) return
 
       // In typing mode (spelling step), support modifier shortcuts:
       if (typing && stage === 'spell') {
@@ -297,11 +368,13 @@ export function LearnView({
         const isHint = (e.altKey && e.key.toLowerCase() === 'h') || (e.ctrlKey && e.key.toLowerCase() === 'h')
         if (isHint) {
           e.preventDefault()
-          if (attempts === 0) {
-            setAttempts(1)
+          if (hintLevel === 0) {
+            // Reveal the first letter / length without burning the retry.
+            setHintLevel(1)
             playSound('tap')
           } else {
-            void finishCard(false)
+            // Second request explicitly gives up and shows the answer.
+            void finishCard(0)
           }
           return
         }
@@ -361,7 +434,7 @@ export function LearnView({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [attempts, cards.length, current, finishCard, idx, next, revealMeaning, startSpelling, stage, ttsRate, ttsVoice])
+  }, [hintLevel, cards.length, current, finishCard, idx, next, revealMeaning, startSpelling, stage, ttsRate, ttsVoice])
 
   const levelUp = useMemo(() => !!levelAfter && levelBefore !== levelAfter, [levelAfter, levelBefore])
 
@@ -647,6 +720,7 @@ export function LearnView({
                   target={current.word.word}
                   autoFocus
                   onSubmit={submitSpelling}
+                  guided={hintLevel >= 1}
                   placeholder="Type the word you hear…"
                   size="xl"
                 />
@@ -665,7 +739,7 @@ export function LearnView({
                 <ArrowRight className="h-4 w-4" />
               </Button>
               {attempts > 0 ? (
-                <Button variant="ghost" size="sm" className="mt-2 w-full" onClick={() => void finishCard(false)}>
+                <Button variant="ghost" size="sm" className="mt-2 w-full" onClick={() => void finishCard(0)}>
                   Show me the answer
                 </Button>
               ) : null}
@@ -679,7 +753,9 @@ export function LearnView({
               <div className="flex flex-col items-center text-center">
                 <Checkmark size={48} tone={wasCorrect ? 'success' : 'error'} />
                 <div className="mt-4 text-base font-semibold">
-                  {wasCorrect ? `Correct — +${GRADE_XP[5]} XP` : `Saved for another round — +${GRADE_XP[0]} XP`}
+                  {wasCorrect
+                    ? `Correct — +${GRADE_XP[attempts === 0 ? 4 : 3]} XP`
+                    : `Saved for another round — +${GRADE_XP[0]} XP`}
                 </div>
                 <p className="mt-1 max-w-sm text-sm leading-relaxed text-muted-foreground">
                   {wasCorrect

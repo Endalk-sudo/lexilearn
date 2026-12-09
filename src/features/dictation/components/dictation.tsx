@@ -33,7 +33,7 @@ import { buzz, playSound } from '@/lib/feel'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { fadeUp, gradeEnter, gradeExit, listItem, stagger, useMotionSafe } from '@/lib/motion'
-import { isTypingTarget } from '@/hooks/use-shortcuts'
+import { isActivationTarget, isTypingTarget } from '@/hooks/use-shortcuts'
 
 export interface DictationSessionData {
   items: DictationItem[]
@@ -83,7 +83,16 @@ export function DictationView({ deckId }: { deckId?: string | null }) {
           api.getNewCards(deckId ?? null, 10),
         ])
         const words: WordDTO[] = [...reviewable, ...fresh].map((c: CardWithWord) => c.word)
-        const built = buildItems(words, picked)
+        let built = buildItems(words, picked)
+        if (built.items.length < MIN_SESSION_ITEMS) {
+          // Everything may be scheduled for tomorrow (or there are only a few
+          // new words). Fall back to any words in scope so dictation is never
+          // a dead end after a Learn/Review session.
+          const extra = await api.getPracticeWords(deckId ?? null, 60)
+          const seen = new Set(words.map((w) => w.id))
+          const merged = [...words, ...extra.filter((w) => !seen.has(w.id))]
+          built = buildItems(merged, picked)
+        }
         if (built.items.length < MIN_SESSION_ITEMS) {
           setPhase('start')
           toast.error('Not enough words here yet — add a few words first.')
@@ -190,12 +199,15 @@ function DictationStart({
   onOpenVoiceSettings: () => void
 }) {
   const { v, t } = useMotionSafe()
-  const available = readiness.status !== 'unavailable'
+  // Wait for the voice probe: starting while it is still running could land in
+  // a silent session on browsers with no English voice.
+  const available = readiness.status === 'ready'
 
   useEffect(() => {
     if (!available) return
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return
+      if (isActivationTarget(e.target) && (e.key === ' ' || e.key === 'Enter')) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
 
       if (e.key === 'Enter' || e.key === ' ') {
@@ -406,7 +418,8 @@ function DictationSession({
   onExit: () => void
 }) {
   const [idx, setIdx] = useState(0)
-  const [replays, setReplays] = useState(0)
+  // The item auto-plays once, so count that first play.
+  const [replays, setReplays] = useState(1)
   const [playing, setPlaying] = useState(false)
   const [shakeKey, setShakeKey] = useState(0)
   const [accSum, setAccSum] = useState(0)
@@ -419,8 +432,20 @@ function DictationSession({
     xp: number
   } | null>(null)
   const finishingRef = useRef(false)
+  const pendingSubmits = useRef<Promise<unknown>[]>([])
+  const levelBeforeRef = useRef<string | null>(null)
   const { pops, pop } = useXpPops()
   const { v, t, reduce } = useMotionSafe()
+
+  // Capture the level at session start so the completion screen can honestly
+  // report a level-up (it was hard-coded to false before).
+  useEffect(() => {
+    let live = true
+    api.getDashboardStats()
+      .then((s) => { if (live) levelBeforeRef.current = s.level.name })
+      .catch(() => {})
+    return () => { live = false }
+  }, [])
 
   const item = items[idx]
   const targetWords = tokenize(item.text).length
@@ -429,7 +454,7 @@ function DictationSession({
     async (text: string, forceSlow = false) => {
       setPlaying(true)
       try {
-        await player.play(text, { preset: forceSlow ? 'slow' : preset })
+        await player.play(text, { preset: forceSlow ? 'slow' : preset, voice: useAppStore.getState().ttsVoice })
       } catch {
         toast.error('Audio failed to play. Check your voice in Settings.')
       } finally {
@@ -472,8 +497,13 @@ function DictationSession({
       setAccSum((s) => s + r.accuracy)
       setAnswered((a) => a + 1)
       setXpEarned((x) => x + r.xp)
+      // Persist here (not in the child) so the session can await every write
+      // before it reads the final stats.
+      pendingSubmits.current.push(
+        api.submitReview(item.wordId, r.grade, 'dictation').catch(() => {})
+      )
     },
-    []
+    [item.wordId]
   )
 
   const next = useCallback(async () => {
@@ -482,16 +512,19 @@ function DictationSession({
       finishingRef.current = true
       const avg = Math.round(accSum / Math.max(1, answered))
       const correct = Math.round((accSum / 100) * Math.max(1, answered))
+      // Every answer must reach the server before the summary reads XP/streak.
+      await Promise.allSettled(pendingSubmits.current.splice(0))
       try {
         const stats = await api.getDashboardStats()
-        onFinish({ accuracy: avg, xp: xpEarned, correct, total: items.length, levelUp: false, streak: stats.streak })
+        const levelUp = !!levelBeforeRef.current && stats.level.name !== levelBeforeRef.current
+        onFinish({ accuracy: avg, xp: xpEarned, correct, total: items.length, levelUp, streak: stats.streak })
       } catch {
         onFinish({ accuracy: avg, xp: xpEarned, correct, total: items.length, levelUp: false, streak: 0 })
       }
       return
     }
     setResult(null)
-    setReplays(0)
+    setReplays(1)
     setIdx((i) => i + 1)
   }, [accSum, answered, idx, items.length, onFinish, result, xpEarned])
 
@@ -501,6 +534,7 @@ function DictationSession({
 
       // In typing mode, DictationItemAnswer handles in-input combos
       if (isTyping) return
+      if (isActivationTarget(e.target) && (e.key === ' ' || e.key === 'Enter')) return
 
       if (e.metaKey || e.ctrlKey || e.altKey) return
 
@@ -529,13 +563,15 @@ function DictationSession({
   const perfect = !!result && result.accuracy === 100
   const verdict = !result
     ? null
-    : perfect
-      ? `Perfect — +${result.xp} XP`
-      : result.accuracy >= 85
-        ? `Nearly — +${result.xp} XP`
-        : result.accuracy >= 60
-          ? `Getting there — +${result.xp} XP`
-          : `Logged for review — +${result.xp} XP`
+    : result.grade === 0
+      // Revealed/failed answers are graded Again regardless of how close the
+      // spelling was; the copy must not imply a "nearly correct" pass.
+      ? `Logged for review — +${result.xp} XP`
+      : perfect
+        ? `Perfect — +${result.xp} XP`
+        : result.accuracy >= 85
+          ? `Nearly — +${result.xp} XP`
+          : `Getting there — +${result.xp} XP`
 
   return (
     <div>
@@ -590,7 +626,7 @@ function DictationSession({
               <p className="mt-3 text-sm text-muted-foreground" lang="am">{item.amharic}</p>
             ) : null}
             <p className="mt-2 text-xs text-muted-foreground num">
-              Played {replays} time{replays === 1 ? '' : 's'} · Space replays
+              Played {replays} time{replays === 1 ? '' : 's'} · Alt+R replays
             </p>
             <div className="mt-4 flex justify-center gap-2" role="radiogroup" aria-label="Playback speed">
               {(['normal', 'slow'] as const).map((option) => (
@@ -771,7 +807,6 @@ function DictationItemAnswer({
       playSound('correct')
       buzz('success')
       popXpFromElement(xp, primaryRef.current, pop)
-      void api.submitReview(item.wordId, grade, 'dictation').catch(() => {})
       return
     }
     setAttempts((a) => a + 1)
@@ -788,7 +823,6 @@ function DictationItemAnswer({
       onPerfect({ tokens, accuracy, grade: 0, xp: DICTATION_XP[0] })
       playSound('wrong')
       buzz('error')
-      void api.submitReview(item.wordId, 0, 'dictation').catch(() => {})
       return
     }
     setHintStage((s) => s + 1)
@@ -878,7 +912,7 @@ function DictationItemAnswer({
           {hintStage === 0 ? 'Need a hint?' : hintStage === 1 ? 'One more hint?' : 'Show me the answer'}
         </Button>
       </div>
-      <p className="mt-3 text-center text-xs text-muted-foreground">Enter to check · Space replays the audio</p>
+      <p className="mt-3 text-center text-xs text-muted-foreground">Enter to check · Alt+R replays the audio</p>
     </div>
   )
 }
@@ -968,7 +1002,7 @@ function DictationComplete({
         <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-medium">
           <span className="flex items-center gap-2">
             <ChevronDown className="h-4 w-4 text-muted-foreground transition-transform duration-200 group-open:rotate-180" aria-hidden="true" />
-            What you transcribed ({session.items.length})
+            Words in this session ({session.items.length})
           </span>
           <span className="text-xs text-muted-foreground">tap to expand</span>
         </summary>

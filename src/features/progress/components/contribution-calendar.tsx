@@ -55,6 +55,9 @@ type Props = {
   data: ContributionDay[]
   /** Number of weeks to display. Defaults to 53 (full year). */
   weeks?: number
+  /** Authoritative streak from AppStat (includes Mentor/shield activity). */
+  currentStreak?: number
+  longestStreak?: number
 }
 
 const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -68,7 +71,7 @@ const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'S
  * - Weekday labels on the left (Mon/Wed/Fri only, to match GitHub)
  * - Hover any cell to see date + count + accuracy
  */
-export function ContributionCalendar({ data, weeks = 53 }: Props) {
+export function ContributionCalendar({ data, weeks = 53, currentStreak: currentStreakProp, longestStreak: longestStreakProp }: Props) {
   const [hovered, setHovered] = useState<ContributionDay | null>(null)
 
   // Rebuild the grid from dates, so the payload can be sparse (only active
@@ -147,6 +150,11 @@ export function ContributionCalendar({ data, weeks = 53 }: Props) {
     }
   }, [data, weeks])
 
+  // Prefer AppStat's authoritative values: the log-derived streak misses
+  // Mentor-only days and shield repairs.
+  const shownCurrentStreak = currentStreakProp ?? currentStreak
+  const shownLongestStreak = longestStreakProp ?? longestStreak
+
   return (
     <div className="space-y-3">
       {/* Summary line */}
@@ -162,14 +170,14 @@ export function ContributionCalendar({ data, weeks = 53 }: Props) {
             · active on <span className="font-medium text-foreground">{totalDays}</span> day{totalDays === 1 ? '' : 's'}
           </span>
         )}
-        {currentStreak > 0 && (
+        {shownCurrentStreak > 0 && (
           <span className="text-muted-foreground">
-            · <span className="font-medium text-foreground">{currentStreak}-day</span> current streak
+            · <span className="font-medium text-foreground">{shownCurrentStreak}-day</span> current streak
           </span>
         )}
-        {longestStreak > 0 && (
+        {shownLongestStreak > 0 && (
           <span className="text-muted-foreground">
-            · <span className="font-medium text-foreground">{longestStreak}-day</span> longest
+            · <span className="font-medium text-foreground">{shownLongestStreak}-day</span> longest
           </span>
         )}
       </div>

@@ -11,8 +11,13 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Tag, Plus, Pencil, Trash2, BookOpen, GraduationCap, Check, X } from 'lucide-react'
 import { toast } from 'sonner'
+import { errorMessage } from '@/lib/utils'
 import { CATEGORY_COLORS, getCategoryStyle } from './category-badge'
 import { cn } from '@/lib/utils'
 
@@ -32,6 +37,8 @@ export function ManageCategoriesDialog({
   const [creating, setCreating] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState<CategorySummary | null>(null)
+  const [deleting, setDeleting] = useState(false)
 
   const setStudyCategory = useAppStore((s) => s.setStudyCategory)
   const navigate = useAppStore((s) => s.navigate)
@@ -67,8 +74,8 @@ export function ManageCategoriesDialog({
       setNewName('')
       await load()
       onCategoriesChanged?.()
-    } catch {
-      toast.error('Could not create category')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not create category'))
     } finally {
       setCreating(false)
     }
@@ -83,19 +90,23 @@ export function ManageCategoriesDialog({
       setEditingId(null)
       await load()
       onCategoriesChanged?.()
-    } catch {
-      toast.error('Could not rename category')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not rename category'))
     }
   }
 
   const handleDelete = async (id: string, name: string) => {
+    setDeleting(true)
     try {
       await api.deleteCategory(id)
       toast.success(`Category "${name}" deleted`)
       await load()
       onCategoriesChanged?.()
-    } catch {
-      toast.error('Could not delete category')
+    } catch (e) {
+      toast.error(errorMessage(e, 'Could not delete category'))
+    } finally {
+      setDeleting(false)
+      setConfirmDelete(null)
     }
   }
 
@@ -106,8 +117,9 @@ export function ManageCategoriesDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg sm:max-w-xl max-h-[85vh] flex flex-col">
+    <>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="max-w-lg sm:max-w-xl max-h-[85vh] flex flex-col">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Tag className="h-5 w-5 text-primary" />
@@ -280,7 +292,7 @@ export function ManageCategoriesDialog({
                         variant="ghost"
                         className="h-7 w-7 text-muted-foreground hover:text-destructive cursor-pointer"
                         aria-label={`Delete ${cat.name}`}
-                        onClick={() => void handleDelete(cat.id, cat.name)}
+                        onClick={() => setConfirmDelete(cat)}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -297,7 +309,31 @@ export function ManageCategoriesDialog({
             Close
           </Button>
         </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={!!confirmDelete} onOpenChange={(v) => { if (!v && !deleting) setConfirmDelete(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete “{confirmDelete?.name}”?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmDelete && confirmDelete.wordCount > 0
+                ? `${confirmDelete.wordCount} word${confirmDelete.wordCount === 1 ? '' : 's'} will be untagged. The words themselves are not deleted.`
+                : 'The category will be removed from your library.'}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>Keep category</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              disabled={deleting}
+              onClick={() => { if (confirmDelete) void handleDelete(confirmDelete.id, confirmDelete.name) }}
+            >
+              {deleting ? 'Deleting…' : 'Delete category'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   )
 }

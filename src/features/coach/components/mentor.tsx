@@ -23,10 +23,11 @@ import { toast } from 'sonner'
 import { fadeUp, revealBlock, springSoft, useMotionSafe } from '@/lib/motion'
 import { buzz, playSend, playSound, typeFeelFromKey } from '@/lib/feel'
 import { isMac } from '@/features/coach/lib/keys'
-import { speak } from '@/lib/tts'
+import { speakWithPrefs } from '@/lib/tts'
 import { api } from '@/lib/api'
 import { isTypingTarget } from '@/hooks/use-shortcuts'
 import { AiProviderModal } from './ai-provider-settings'
+import { useAppStore } from '@/lib/store'
 
 type Branch = { id:string; title:string; focusTag:string; mode:string; difficultyCeiling:number; locked:boolean; createdAt:string }
 type Node = { id:string; branchId:string; kind:string; prompt:string; expectedPatterns:string; hints:string; targetTags:string; difficulty:number }
@@ -126,6 +127,7 @@ export function MentorView() {
   const [branchMode, setBranchMode] = useState('drill')
   const [difficulty, setDifficulty] = useState('3')
   const [explainMore, setExplainMore] = useState('')
+  const [explainAnswer, setExplainAnswer] = useState('')
   const [explainLoading, setExplainLoading] = useState(false)
   const [mapOpen, setMapOpen] = useState(false)
   const [memoryOpen, setMemoryOpen] = useState(false)
@@ -148,22 +150,36 @@ export function MentorView() {
       if (!r.ok) throw new Error((await r.json()).error || 'Failed to load Mentor')
       const data = await r.json() as Overview
       setOverview(data)
-      setBranchId(prev => prev || data.branches[0]?.id || '')
+      // Consume a branch picked from Coach Lab (one-shot).
+      const pending = useAppStore.getState().coachBranchId
+      if (pending && data.branches.some((b) => b.id === pending)) {
+        setBranchId(pending)
+        useAppStore.getState().setCoachBranchId(null)
+      } else {
+        setBranchId(prev => prev || data.branches[0]?.id || '')
+      }
       api.getOllamaStatus().then(setOllamaStatus).catch(() => setOllamaStatus({ available: false, models: [] }))
     } catch (e) { toast.error(errorMessage(e, 'Could not load Mentor')) }
     finally { setLoading(false) }
   }, [])
 
+  const questionLoadingRef = useRef(false)
+  const [questionError, setQuestionError] = useState(false)
   const nextQuestion = useCallback(async (id = branchId) => {
-    if (!id) return
-    setSubmitting(true); setFeedback(null); setDiagnosis(null); setHintLevel(0); setHintsList([]); setAnswer(''); setSelfCorrecting(false); setSelfCorrection(''); setFollowUpAnswer(''); setFollowUpSent(false)
+    if (!id || questionLoadingRef.current) return
+    questionLoadingRef.current = true
+    setQuestionError(false)
+    setSubmitting(true); setFeedback(null); setDiagnosis(null); setHintLevel(0); setHintsList([]); setAnswer(''); setSelfCorrecting(false); setSelfCorrection(''); setFollowUpAnswer(''); setFollowUpSent(false); setExplainMore(''); setExplainAnswer('')
     try {
       const r = await fetch('/api/lexilearn?action=mentorNext', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({branchId:id}) })
       const data = await r.json()
       if (!r.ok) throw new Error(data.error || 'Could not create next question')
       setNode(data); setTimeout(()=>answerRef.current?.focus(),100)
-    } catch(e){ toast.error(errorMessage(e, 'Mentor could not create a question')) }
-    finally { setSubmitting(false) }
+    } catch(e){
+      setQuestionError(true)
+      toast.error(errorMessage(e, 'Mentor could not create a question'))
+    }
+    finally { questionLoadingRef.current = false; setSubmitting(false) }
   }, [branchId])
 
   // Guards keep the load/fetch side effects to the first mount and the first
@@ -238,7 +254,7 @@ export function MentorView() {
     try {
       const r = await fetch('/api/lexilearn?action=mentorAttempt', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ nodeId:node.id, answer:answer.trim(), confidence, hintLevel, selfCorrect:selfCorrection.trim() }) })
       const d = await r.json(); if(!r.ok) throw new Error(d.error || 'Evaluation failed')
-      setFeedback(d.feedback); setDiagnosis(d.diagnosis); setSelfCorrecting(false); await load()
+      setFeedback(d.feedback); setDiagnosis(d.diagnosis); setSelfCorrecting(false); setExplainMore(''); setExplainAnswer(''); await load()
       const pct = Math.round((d.score ?? 0)*100)
       if ((d.score ?? 0) >= 0.75) { playSound('correct'); buzz('success') } else { playSound('wrong'); buzz('light') }
       toast.success(`+${d.xpGain ?? 0} XP · ${pct}% learning score`)
@@ -272,7 +288,9 @@ export function MentorView() {
     try {
       const r = await fetch('/api/lexilearn?action=mentorExplain', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ query:explainMore, context:feedback.explanation }) })
       const d = await r.json(); if(!r.ok) throw new Error(d.error || 'Explain failed')
-      setExplainMore(d.response || '')
+      // Render the answer separately: the old code replaced the question input
+      // with the response, so the explanation was never actually shown.
+      setExplainAnswer(d.response || '')
     } catch {
       // The endpoint is optional; the conversation simply keeps flowing without it.
       toast.error('Deep explanation is unavailable right now')
@@ -460,7 +478,14 @@ export function MentorView() {
 
       <Card className="overflow-hidden surface rounded-3xl border-none">
         <CardContent className="p-5 sm:p-7">
-          {!node ? (
+          {!node ? questionError ? (
+            <EmptyState
+              title="Couldn't create a question"
+              hint="The Mentor could not reach the local AI. Check that Ollama or your configured provider is running, then retry."
+              actionLabel="Retry"
+              onAction={() => void nextQuestion()}
+            />
+          ) : (
             <div className="space-y-4" aria-live="polite">
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin text-primary"/>
@@ -517,7 +542,7 @@ export function MentorView() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => speak(node.prompt)}
+                  onClick={() => speakWithPrefs(node.prompt)}
                   className="gap-1.5 h-8 text-xs font-medium cursor-pointer shrink-0 self-end sm:self-auto rounded-xl shadow-neu-sm hover:shadow-neu active:shadow-neu-pressed"
                   title="Listen to challenge"
                 >
@@ -686,9 +711,10 @@ export function MentorView() {
                   onExplain={explain}
                   explainMore={explainMore}
                   setExplainMore={setExplainMore}
+                  explainAnswer={explainAnswer}
                   explainLoading={explainLoading}
                   onNext={() => nextQuestion()}
-                  onSpeak={speak}
+                  onSpeak={speakWithPrefs}
                 />
               )}
             </motion.div>
@@ -772,7 +798,7 @@ function MapPanel({ overview, activeBranchId, onPick, onNew }: {
 }
 
 function FeedbackView({
-  feedback, diagnosis, answer, followUpAnswer, setFollowUpAnswer, followUpSent, onSendFollowUp, onExplain, explainMore, setExplainMore, explainLoading, onNext, onSpeak,
+  feedback, diagnosis, answer, followUpAnswer, setFollowUpAnswer, followUpSent, onSendFollowUp, onExplain, explainMore, setExplainMore, explainAnswer, explainLoading, onNext, onSpeak,
 }: {
   feedback: Feedback
   diagnosis: Diagnosis
@@ -784,6 +810,7 @@ function FeedbackView({
   onExplain: () => void
   explainMore: string
   setExplainMore: (v: string) => void
+  explainAnswer: string
   explainLoading: boolean
   onNext: () => void
   onSpeak: (t: string) => void
@@ -878,9 +905,9 @@ function FeedbackView({
 
       {/* Multi-metric skill radar */}
       <div className="grid grid-cols-3 gap-2.5">
-        <Metric label="Grammar" value={feedback.scores.grammar ?? 0.8} />
-        <Metric label="Naturalness" value={feedback.scores.naturalness ?? 0.8} />
-        <Metric label="Task Completion" value={feedback.scores.task_completion ?? 0.8} />
+        <Metric label="Grammar" value={feedback.scores.grammar ?? 0} />
+        <Metric label="Naturalness" value={feedback.scores.naturalness ?? 0} />
+        <Metric label="Task Completion" value={feedback.scores.task_completion ?? 0} />
       </div>
 
       {/* Follow-up retrieval reinforcement */}
@@ -921,7 +948,7 @@ function FeedbackView({
           ) : (
             <div className="mt-2 flex items-center gap-2 rounded-xl bg-success-soft p-3 text-sm text-success font-medium shadow-neu-sm">
               <Check className="h-4 w-4 shrink-0" />
-              <span>Reinforcement registered! Active recall cements long-term mastery.</span>
+              <span>Good practice — this follow-up is not graded or saved.</span>
             </div>
           )}
         </div>
@@ -956,6 +983,11 @@ function FeedbackView({
           </Button>
         </div>
         {explainLoading && <p className="text-xs text-muted-foreground">The Mentor is analyzing your question…</p>}
+        {explainAnswer ? (
+          <div className="surface-inset rounded-xl p-3 text-sm leading-relaxed whitespace-pre-wrap">
+            {explainAnswer}
+          </div>
+        ) : null}
       </div>
     </div>
   )

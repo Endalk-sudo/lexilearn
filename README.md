@@ -2,7 +2,7 @@
 
 > **Local-First, Privacy-Focused English Vocabulary Learning Platform with Tactile Neumorphism (Soft UI) and Local AI Mentoring**
 
-[![Version](https://img.shields.io/badge/version-0.4.1-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-0.4.2-blue.svg)](package.json)
 [![Next.js](https://img.shields.io/badge/Next.js-16%20(Turbopack)-black.svg)](https://nextjs.org/)
 [![React](https://img.shields.io/badge/React-19-61dafb.svg)](https://react.dev/)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind-v4-38bdf8.svg)](https://tailwindcss.com/)
@@ -119,6 +119,9 @@ pnpm db:seed
 
 # Verify database integrity (exits non-zero on failure)
 pnpm db:verify
+
+# One-off: add category links to a database seeded before v0.4.2
+pnpm db:categories
 ```
 
 `db:seed` refuses to run when decks already exist, because seeding replaces the

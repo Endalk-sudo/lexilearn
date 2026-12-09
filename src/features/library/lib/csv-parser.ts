@@ -113,8 +113,34 @@ function mapHeader(parts: string[]): { map: Record<number, keyof ParsedWord>; wo
   return Object.keys(map).length > 0 ? { map, wordIndex } : null
 }
 
+/**
+ * Split text into records on newlines that are NOT inside a quoted field.
+ * RFC-4180 allows embedded newlines, and Excel exports start with a UTF-8 BOM
+ * (which used to make the first header cell `\uFEFFword` and fail detection).
+ */
+function splitRecords(text: string): string[] {
+  const source = text.replace(/^\uFEFF/, '')
+  const out: string[] = []
+  let record = ''
+  let quoted = false
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]
+    if (ch === '"') {
+      if (quoted && source[i + 1] === '"') { record += '""'; i++ } else { quoted = !quoted; record += ch }
+    } else if ((ch === '\n' || ch === '\r') && !quoted) {
+      if (ch === '\r' && source[i + 1] === '\n') i++
+      out.push(record)
+      record = ''
+    } else {
+      record += ch
+    }
+  }
+  out.push(record)
+  return out
+}
+
 export function parseCsv(text: string): ParsedWord[] {
-  const rawLines = text.split(/\r?\n/)
+  const rawLines = splitRecords(text)
   // Detect the delimiter once per file (majority wins) so mixed content
   // cannot flip parsing halfway through the import.
   const sample = rawLines.filter((l) => l.trim()).slice(0, 20)

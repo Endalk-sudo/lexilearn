@@ -1,7 +1,11 @@
 {
   "name": "lexilearn",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
+  "packageManager": "pnpm@10.18.0",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "next dev -p 8000 -H 127.0.0.1 2>&1 | tee dev.log",
     "build": "next build && cp -r .next/static .next/standalone/.next/ && cp -r public .next/standalone/",
@@ -11,6 +15,7 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:verify": "tsx scripts/verify-db.ts",
     "db:backfill": "tsx scripts/backfill-activity.ts",
+    "db:categories": "tsx scripts/backfill-categories.ts",
     "db:reset": "tsx scripts/reset-db.ts && drizzle-kit push",
     "e2e": "python3 tests/e2e/test_phased.py",
     "e2e:deep": "python3 tests/e2e/test_deep_integration.py",

@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import { api, type Analytics, type DashboardStats, type Settings } from '@/lib/api'
 import { ACCENT_THEMES, useAppStore } from '@/lib/store'
+import { clearResume } from '@/lib/resume'
 import { PageHeader, SectionHeader } from '@/components/layout/page-header'
 import { SegmentedControl } from '@/components/layout/segmented-control'
 import { NextStep } from '@/components/layout/next-step'
@@ -258,7 +259,7 @@ function OverviewPanel() {
 
         <div className="surface rounded-3xl p-6 border-none">
           <SectionHeader title="How you grade" description="Again through Easy, across all reviews." />
-          {data.gradeDistribution.length ? (
+          {data.gradeDistribution.some((g) => g.count > 0) ? (
             <ul className="mt-4 space-y-3">
               {data.gradeDistribution.map((grade, i) => (
                 <li key={grade.grade}>
@@ -287,7 +288,7 @@ function OverviewPanel() {
       <div className="surface rounded-3xl p-6 border-none">
         <SectionHeader title="Consistency" description="Every square is a day you showed up." />
         <div className="mt-4">
-          <ContributionCalendar data={data.heatmap} />
+          <ContributionCalendar data={data.heatmap} currentStreak={data.streak} longestStreak={data.longestStreak} />
         </div>
       </div>
 
@@ -304,7 +305,7 @@ function OverviewPanel() {
             <thead>
               <tr className="border-b border-border/60 text-left">
                 <th scope="col" className="label py-2 pr-4 text-muted-foreground">Deck</th>
-                <th scope="col" className="label px-2 py-2 text-right text-muted-foreground">Total</th>
+                <th scope="col" className="label px-2 py-2 text-right text-muted-foreground">Direct words</th>
                 <th scope="col" className="label px-2 py-2 text-right text-muted-foreground">Mastered</th>
                 <th scope="col" className="label px-2 py-2 text-right text-muted-foreground">Active</th>
                 <th scope="col" className="label px-2 py-2 text-right text-muted-foreground">Accuracy</th>
@@ -335,7 +336,7 @@ function OverviewPanel() {
                 setShowAllLogs((s) => !s)
                 setVisibleLogCount(25)
               }}>
-                {showAllLogs ? 'Show less' : `Show all ${Math.min(100, data.recentLogs.length)}`}
+                {showAllLogs ? 'Show less' : 'Show more activity'}
               </Button>
             ) : null
           }
@@ -444,6 +445,18 @@ function SettingsPanel() {
     [saved, settings]
   )
 
+  // Warn before a full-page reload/close while preferences are unsaved. (SPA
+  // view switches still discard, but the sticky bar makes that recoverable.)
+  useEffect(() => {
+    if (!dirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirty])
+
   const handleSave = useCallback(async () => {
     if (!settings) return
     setSaving(true)
@@ -454,6 +467,8 @@ function SettingsPanel() {
       s.setAutoSpeak(settings.autoSpeak)
       // Keep the instantly-applied chrome state in sync with what we saved.
       s.setStudyText(settings.studyText)
+      s.setTtsVoice(settings.ttsVoice)
+      s.setTtsRate(settings.ttsRate)
       playSound('correct')
       toast.success('Preferences saved')
     } catch {
@@ -741,6 +756,11 @@ function SettingsPanel() {
                 aria-pressed={active}
                 onClick={() => {
                   setTheme(option.value)
+                  // Mirror the value into the settings snapshot too: otherwise
+                  // a later "Save changes" for another preference would POST
+                  // the stale theme and silently revert this choice.
+                  setSettings((prev) => (prev ? { ...prev, theme: option.value } : prev))
+                  setSaved((prev) => (prev ? { ...prev, theme: option.value } : prev))
                   void api.updateSettings({ theme: option.value }).catch(() => {})
                 }}
                 className={cn('h-auto flex-col gap-1.5 py-4 rounded-2xl', active ? 'shadow-neu-primary' : 'shadow-neu-sm hover:shadow-neu')}
@@ -820,6 +840,9 @@ function SettingsPanel() {
                   onClick={async () => {
                     try {
                       await api.resetProgress()
+                      // A saved mid-session position points at progress that
+                      // no longer exists after a reset.
+                      clearResume()
                       toast.success('Progress reset')
                       window.location.reload()
                     } catch {

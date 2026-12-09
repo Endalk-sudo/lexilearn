@@ -13,12 +13,12 @@
  *    cannot grow it without bound.
  */
 
-const VERSION = 'lexilearn-v3'
+const VERSION = 'lexilearn-v4'
 const SHELL_CACHE = `${VERSION}-shell`
 const STATIC_CACHE = `${VERSION}-static`
 const API_CACHE = `${VERSION}-api`
 
-const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/logo.png', '/apple-touch-icon.png', '/icon.svg', '/favicon.ico']
+const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/logo.png', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png', '/icon.svg', '/favicon.ico']
 
 // Actions safe to replay briefly offline. Everything else (quiz, reviewable,
 // due, new, search, analytics, mentor*, claimChallenge, ...) passes through

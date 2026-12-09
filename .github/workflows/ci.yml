@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 jobs:
   lint:
@@ -35,7 +35,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: npx tsc --noEmit
 
-  e2e:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,15 +47,8 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Install Playwright
-        run: pip install playwright && playwright install chromium
-      - name: Build app
-        run: pnpm build
-      - name: Start server
-        run: pnpm start &
-        env:
-          PORT: 3000
-      - name: Wait for server
-        run: npx wait-on http://localhost:3000 --timeout 30000
-      - name: Run e2e tests
-        run: pnpm e2e:isolated
+      - run: pnpm test
+
+  # The browser suite lives in .github/workflows/e2e.yml, which prepares the
+  # database before building. Keeping a second, DB-less copy here only produced
+  # a false failure on clean runners.

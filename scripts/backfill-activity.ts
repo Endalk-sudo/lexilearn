@@ -7,12 +7,14 @@ import Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { eq } from 'drizzle-orm'
 import { resolveDbPath } from '../src/db/env'
+import { dayKey } from '../src/lib/date'
 import * as schema from '../src/db/schema'
 
 const sqlite = new Database(resolveDbPath())
 sqlite.pragma('foreign_keys = ON')
 const db = drizzle(sqlite, { schema })
-const { word, reviewLog, appStat } = schema
+const { word, reviewLog, srsCard, appStat } = schema
+const FORCE = process.argv.includes('--force') || process.env.LEXILEARN_BACKFILL_FORCE === '1'
 
 async function upsertStat(key: string, value: string) {
   await db.insert(appStat).values({ key, value }).onConflictDoUpdate({ target: appStat.key, set: { value } })
@@ -25,8 +27,20 @@ async function main() {
     return
   }
 
-  // Clear existing logs (optional — comment out to keep)
+  // Demo-only and destructive: never run over real study history without an
+  // explicit flag.
+  const existingLogs = await db.$count(reviewLog)
+  if (existingLogs > 0 && !FORCE) {
+    console.log('⚠️  This database already has review history.')
+    console.log('    Backfill generates random demo data and resets SRS cards.')
+    console.log('    Re-run with: pnpm db:backfill -- --force')
+    return
+  }
+
+  // Clear existing logs and SRS cards so the fabricated history is internally
+  // consistent (a stale SRS card would contradict the new logs).
   await db.delete(reviewLog)
+  await db.delete(srsCard)
 
   const today = new Date()
   today.setHours(0, 0, 0, 0)
@@ -79,24 +93,30 @@ async function main() {
   const allLogs = await db.select().from(reviewLog)
   const xp = allLogs.reduce((sum, l) => sum + (l.grade === 0 ? 1 : l.grade === 3 ? 3 : l.grade === 4 ? 5 : 8), 0)
   await upsertStat('totalXp', String(xp))
+  const todayKey = dayKey(today)
+  const xpToday = allLogs
+    .filter((l) => dayKey(l.reviewedAt) === todayKey)
+    .reduce((sum, l) => sum + (l.grade === 0 ? 1 : l.grade === 3 ? 3 : l.grade === 4 ? 5 : 8), 0)
+  await upsertStat('xpDayKey', todayKey)
+  await upsertStat('xpToday', String(xpToday))
 
   // Streak: count consecutive days with activity ending today or yesterday
   const byDay = new Map<string, boolean>()
   for (const l of allLogs) {
-    byDay.set(l.reviewedAt.toISOString().slice(0, 10), true)
+    byDay.set(dayKey(l.reviewedAt), true)
   }
   let streak = 0
   const cursor = new Date(today)
-  if (!byDay.has(cursor.toISOString().slice(0, 10))) {
+  if (!byDay.has(dayKey(cursor))) {
     cursor.setDate(cursor.getDate() - 1)
   }
-  while (byDay.has(cursor.toISOString().slice(0, 10))) {
+  while (byDay.has(dayKey(cursor))) {
     streak++
     cursor.setDate(cursor.getDate() - 1)
   }
   await upsertStat('streak', String(streak))
-  await upsertStat('longestStreak', String(Math.max(streak, 42)))
-  await upsertStat('lastSessionDate', today.toISOString().slice(0, 10))
+  await upsertStat('longestStreak', String(streak))
+  await upsertStat('lastSessionDate', dayKey(today))
 
   console.log(`✅ Backfilled ${totalLogs} review logs across ~10 months`)
   console.log(`   Total reviews: ${totalReviews}`)

@@ -1,5 +1,6 @@
-import { NextResponse } from "next/server";
+import { NextResponse } from 'next/server'
 
-export async function GET() {
-  return NextResponse.json({ message: "Hello, world!" });
+// Minimal service marker. The real API lives at /api/lexilearn; health at /health.
+export function GET() {
+  return NextResponse.json({ ok: true, service: 'lexilearn', api: '/api/lexilearn' })
 }

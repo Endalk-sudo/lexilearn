@@ -11,7 +11,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { Tag, Plus, Check } from 'lucide-react'
 import { toast } from 'sonner'
 import { getCategoryStyle } from './category-badge'
-import { cn } from '@/lib/utils'
+import { cn, errorMessage } from '@/lib/utils'
 
 type WordValues = {
   word?: string
@@ -106,7 +106,7 @@ export function WordFormDialog({ open, onOpenChange, onSaved, deckId, initialVal
   }
 
   const handleSave = async () => {
-    if (!isEdit && !word.trim()) {
+    if (!word.trim()) {
       toast.error('Word is required')
       return
     }
@@ -118,19 +118,24 @@ export function WordFormDialog({ open, onOpenChange, onSaved, deckId, initialVal
     setCefrError('')
     setSaving(true)
     try {
+      // Send the raw strings, including empty ones: the server treats '' as
+      // "clear this field". Sending undefined meant an edit could never remove
+      // a definition, example, translation or synonym list.
       const fields = {
-        pos: pos || undefined,
-        ipa: ipa || undefined,
-        definition: definition || undefined,
-        example: example || undefined,
-        cefr: cefrNorm || undefined,
-        synonyms: synonyms || undefined,
-        antonyms: antonyms || undefined,
-        amharic: amharic || undefined,
+        pos,
+        ipa,
+        definition,
+        example,
+        cefr: cefrNorm,
+        synonyms,
+        antonyms,
+        amharic,
         categoryIds: selectedCategoryIds,
       }
       if (isEdit) {
-        const res = await api.updateWord(initialValues.id!, fields)
+        // Headword edits keep the SRS card/history; deleting and re-adding
+        // would silently throw them away.
+        const res = await api.updateWord(initialValues.id!, { ...fields, word: word.trim() })
         toast.success('Word updated')
         onOpenChange(false)
         onSaved(res.word)
@@ -141,8 +146,10 @@ export function WordFormDialog({ open, onOpenChange, onSaved, deckId, initialVal
         onOpenChange(false)
         onSaved()
       }
-    } catch {
-      toast.error(isEdit ? 'Failed to update word' : 'Failed to add word')
+    } catch (e) {
+      // Show the server's reason (e.g. duplicate word, CEFR rejection)
+      // instead of a generic message.
+      toast.error(errorMessage(e, isEdit ? 'Failed to update word' : 'Failed to add word'))
     } finally {
       setSaving(false)
     }
@@ -155,12 +162,10 @@ export function WordFormDialog({ open, onOpenChange, onSaved, deckId, initialVal
           <DialogTitle>{isEdit ? 'Edit word' : 'Add word'}</DialogTitle>
         </DialogHeader>
         <div className="space-y-3.5 max-h-[70vh] overflow-y-auto pr-1">
-          {!isEdit && (
-            <div>
-              <Label htmlFor="wf-word">Word</Label>
-              <Input id="wf-word" value={word} onChange={(e) => setWord(e.target.value)} placeholder="serendipity" />
-            </div>
-          )}
+          <div>
+            <Label htmlFor="wf-word">Word</Label>
+            <Input id="wf-word" value={word} onChange={(e) => setWord(e.target.value)} placeholder="serendipity" />
+          </div>
 
           {/* Categories Selector */}
           <div>

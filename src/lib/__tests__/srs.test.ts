@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { calculateSm2, getLevel, GRADE_XP, type SrsCard } from '@/lib/srs'
+import { calculateSm2, getLevel, GRADE_XP, MAX_EASE_FACTOR, MAX_INTERVAL_DAYS, type SrsCard } from '@/lib/srs'
 
 describe('calculateSm2', () => {
   const baseCard: SrsCard = {
@@ -70,6 +70,29 @@ describe('calculateSm2', () => {
     const before = new Date()
     const result = calculateSm2(baseCard, 4)
     expect(result.lastReviewed!.getTime()).toBeGreaterThanOrEqual(before.getTime())
+  })
+
+  it('caps the interval so nextReview always stays a valid Date', () => {
+    const result = calculateSm2(
+      { ...baseCard, repetitions: 10, interval: MAX_INTERVAL_DAYS, easeFactor: MAX_EASE_FACTOR },
+      5,
+    )
+    expect(result.interval).toBeLessThanOrEqual(MAX_INTERVAL_DAYS)
+    expect(Number.isFinite(result.nextReview.getTime())).toBe(true)
+  })
+
+  it('stays valid after 50 consecutive Easy grades', () => {
+    let card: SrsCard = { ...baseCard }
+    for (let i = 0; i < 50; i++) card = calculateSm2(card, 5)
+    expect(card.easeFactor).toBeLessThanOrEqual(MAX_EASE_FACTOR)
+    expect(Number.isFinite(card.nextReview.getTime())).toBe(true)
+  })
+
+  it('lowers ease on Hard but never below the floor', () => {
+    const result = calculateSm2({ ...baseCard, easeFactor: 1.3 }, 3)
+    expect(result.easeFactor).toBe(1.3)
+    const normal = calculateSm2({ ...baseCard, easeFactor: 2.5 }, 3)
+    expect(normal.easeFactor).toBeCloseTo(2.36, 5)
   })
 })
 

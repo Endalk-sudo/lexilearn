@@ -89,6 +89,22 @@ describe('parseCsv', () => {
     ])
   })
 
+  it('strips a UTF-8 BOM before header detection', () => {
+    const rows = parseCsv('\uFEFFword,definition\napple,a fruit')
+    expect(rows).toEqual([{ word: 'apple', definition: 'a fruit' }])
+  })
+
+  it('keeps a quoted newline inside one field', () => {
+    const rows = parseCsv('word,definition\napple,"a fruit\nthat grows on trees"')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].definition).toBe('a fruit\nthat grows on trees')
+  })
+
+  it('does not split on a newline inside quotes in the header row', () => {
+    const rows = parseCsv('"word","definition"\napple,a fruit')
+    expect(rows).toEqual([{ word: 'apple', definition: 'a fruit' }])
+  })
+
   it('never lets a data row re-map the columns once a header is read', () => {
     const rows = parseCsv('word,definition\napple,a fruit\nmeaning,synonym | gloss\npear,a fruit')
     expect(rows.map((r) => r.word)).toEqual(['apple', 'meaning', 'pear'])

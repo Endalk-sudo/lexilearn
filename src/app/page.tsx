@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from 'react'
 import dynamic from 'next/dynamic'
+import { useTheme } from 'next-themes'
 import { AnimatePresence, motion } from 'framer-motion'
 import { AppSidebar, MobileTabs, MobileTopBar, ShellOverlays } from '@/components/app-shell'
 import { LaptopTopNav } from '@/components/layout/laptop-top-nav'
@@ -72,6 +73,7 @@ export default function Home() {
   const view = useAppStore((s) => s.view)
   const deckId = useAppStore((s) => s.deckId)
   const { v, t } = useMotionSafe()
+  const { setTheme } = useTheme()
   const mainRef = useRef<HTMLElement>(null)
   const firstView = useRef(true)
 
@@ -100,12 +102,20 @@ export default function Home() {
       if (!s) return
       const st = useAppStore.getState()
       if (typeof s.autoSpeak === 'boolean') st.setAutoSpeak(s.autoSpeak)
+      if (typeof s.ttsVoice === 'string') st.setTtsVoice(s.ttsVoice)
+      if (typeof s.ttsRate === 'number') st.setTtsRate(s.ttsRate)
       // Server wins over the localStorage guess applied by syncStudyPrefs.
       if (s.studyText === 'large' || s.studyText === 'largest' || s.studyText === 'comfortable') {
         st.setStudyText(s.studyText)
       }
+      // Apply the server theme only on a device that has never chosen one;
+      // otherwise next-themes' local preference should win.
+      const localTheme = (() => { try { return localStorage.getItem('theme') } catch { return null } })()
+      if (!localTheme && (s.theme === 'light' || s.theme === 'dark' || s.theme === 'system')) {
+        setTheme(s.theme)
+      }
     }).catch(() => {})
-  }, [])
+  }, [setTheme])
 
   return (
     <div className="relative flex min-h-dvh">

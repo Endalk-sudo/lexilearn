@@ -13,6 +13,15 @@ export interface ShortcutDefinition {
   action: (event: KeyboardEvent) => void
 }
 
+/**
+ * True when the event target is a native interactive control. Space/Enter on a
+ * focused button must activate that button, not the page's study shortcut.
+ */
+export function isActivationTarget(target: EventTarget | null): boolean {
+  const el = target as { closest?: (sel: string) => unknown } | null
+  return !!el?.closest?.('button, a[href], [role="button"], [role="radio"], [role="checkbox"], [role="switch"], summary, [role="tab"]')
+}
+
 /** Check if active element is an input, textarea, or contentEditable element */
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') return false

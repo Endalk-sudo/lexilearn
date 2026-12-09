@@ -17,7 +17,7 @@ import { PageHeader } from '@/components/layout/page-header'
 import { cn, errorMessage } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useAppStore } from '@/lib/store'
-import { speak } from '@/lib/tts'
+import { speakWithPrefs } from '@/lib/tts'
 import { typeFeelFromKey } from '@/lib/feel'
 import { fadeUp, stagger, useMotionSafe } from '@/lib/motion'
 import { fmtTag } from '@/features/coach/components/mentor'
@@ -58,6 +58,7 @@ const SPEAK_PROMPTS = [
 
 export function CoachLabView() {
   const setCoachTab = useAppStore(s=>s.setCoachTab)
+  const setCoachBranchId = useAppStore(s=>s.setCoachBranchId)
   const [mastery,setMastery]=useState<Mastery[]>([])
   const [branches,setBranches]=useState<Branch[]>([])
   const [report,setReport]=useState<Report|null>(null)
@@ -93,7 +94,7 @@ export function CoachLabView() {
   async function generateReport(){
     setReportLoading(true)
     try {
-      const r=await fetch('/api/lexilearn?action=mentorWeeklyReport',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
+      const r=await fetch('/api/lexilearn?action=mentorWeeklyReport',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ force: !!report })})
       const d=await r.json(); if(!r.ok) throw new Error(d.error||'Could not generate report')
       setReport(d.report); toast.success(d.cached?'Loaded this week’s report':'Weekly report generated')
     }
@@ -246,7 +247,7 @@ export function CoachLabView() {
           {branches.length ? branches.map((b, i) => {
             const pct=Math.round(get(b.focusTag)*100); const gated=b.difficultyCeiling>=4 && pct<75
             return (
-              <button key={b.id} onClick={()=>setCoachTab('coach')} className="flex w-full items-center gap-3.5 rounded-2xl surface-inset p-3.5 text-left transition-all hover:shadow-neu-sm active:shadow-neu-pressed border-none cursor-pointer">
+              <button key={b.id} onClick={()=>{ setCoachBranchId(b.id); setCoachTab('coach') }} className="flex w-full items-center gap-3.5 rounded-2xl surface-inset p-3.5 text-left transition-all hover:shadow-neu-sm active:shadow-neu-pressed border-none cursor-pointer">
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-card shadow-neu-sm text-primary text-xs font-semibold tabular-nums">{i+1}</div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
@@ -319,7 +320,7 @@ export function CoachLabView() {
               <div className="label text-muted-foreground">Target</div>
               <p className="mt-2 text-lg font-semibold leading-relaxed">{target}</p>
               <div className="mt-3 flex gap-2">
-                <Button variant="outline" size="sm" onClick={()=>speak(target)} className="gap-2 rounded-xl shadow-neu-sm hover:shadow-neu active:shadow-neu-pressed"><Volume2 className="h-4 w-4"/>Listen</Button>
+                <Button variant="outline" size="sm" onClick={()=>speakWithPrefs(target)} className="gap-2 rounded-xl shadow-neu-sm hover:shadow-neu active:shadow-neu-pressed"><Volume2 className="h-4 w-4"/>Listen</Button>
                 <Button variant="ghost" size="sm" onClick={()=>setTarget(SPEAK_PROMPTS[Math.floor(Math.random()*SPEAK_PROMPTS.length)])} className="rounded-xl hover:shadow-neu-sm">New sentence</Button>
               </div>
             </div>
